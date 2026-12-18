@@ -508,7 +508,6 @@ def api_company_delete(company_id: int):
 
 CONTRACT_DIRECTIONS = ("sell", "buy")    # sell=销售（收入侧）/ buy=采购（成本侧）
 CONTRACT_STATUSES = ("active", "done", "terminated", "expired")
-CONTRACTS_LIST_LIMIT = 500
 
 
 @app.route("/api/projects", methods=["GET", "POST"])
@@ -686,9 +685,11 @@ def api_contracts():
             conn.commit()
             row = conn.execute("SELECT * FROM contracts WHERE id=?", (target_id,)).fetchone()
             return jsonify({"success": True, "contract": dict(row)})
-        # 台账列表：方向/状态/项目/关键词筛选；合同量级小，一次最多 500 条
-        # export=1：导出当前筛选下全部合同（与银行流水、发票台账导出口径一致），并带上原件路径
+        # 台账列表：方向/状态/项目/关键词筛选；分页展示（与银行流水、发票台账一致）
+        # export=1：导出当前筛选下全部合同（不分页），并带上原件路径
         export = request.args.get("export") in {"1", "true"}
+        page = _page_int(request.args.get("page"), 1)
+        page_size = min(200, max(10, _page_int(request.args.get("page_size"), 50)))
         company_id = company_id_from()
         where = ["company_id=?"]
         params: list[Any] = [company_id]
@@ -718,8 +719,8 @@ def api_contracts():
             like = f"%{keyword}%"
             params.extend([like, like, like])
         where_sql = " AND ".join(where)
-        limit_sql = "" if export else " LIMIT ?"
-        query_params: list[Any] = [*params] if export else [*params, CONTRACTS_LIST_LIMIT]
+        limit_sql = "" if export else " LIMIT ? OFFSET ?"
+        query_params: list[Any] = [*params] if export else [*params, page_size, (page - 1) * page_size]
         rows = conn.execute(
             "SELECT contracts.*,"
             " (SELECT d.file_name FROM documents d WHERE d.id=contracts.document_id AND d.company_id=contracts.company_id) AS document_file_name,"
@@ -744,7 +745,8 @@ def api_contracts():
             else:
                 item.pop("document_file_name", None)
             contracts.append(item)
-        return jsonify({"success": True, "contracts": contracts, "total": total})
+        return jsonify({"success": True, "contracts": contracts, "total": total,
+                        "page": page, "page_size": page_size})
     except ValueError as exc:
         return jsonify(success=False, error=str(exc)), 400
     finally:

@@ -285,7 +285,6 @@
     .ledger-total { justify-self: center; text-align: center; color: var(--muted); font-size: 12px; min-width: 0; }
     #prevLedgerPage, #nextLedgerPage, .export-ledger-btn { min-width: 82px; }
     .export-ledger-btn { margin-left: 18px; }
-    #ctExport { margin-left: 0; }
     .filter-popover-wrap { position: relative; display: inline-flex; flex: 0 0 auto; }
     .compact-filter-btn { height: 38px; min-height: 38px; padding: 0 11px; white-space: nowrap; box-shadow: none; }
     .compact-filter-btn.has-filter { color: var(--brand); border-color: rgba(53,199,165,.54); background: rgba(53,199,165,.12); }
@@ -507,7 +506,7 @@
       <!-- v1.0.5：直接引用 app.ico 本身，任务栏/快捷方式/安装包/页面全部同一份文件 -->
       <img src="/app.ico" width="38" height="38" alt="首席执行官 logo">
       <span>首席执行官</span>
-      <span class="version" id="version-pill">v1.4.4</span>
+      <span class="version" id="version-pill">v1.4.5</span>
     </div>
     <nav>
       <button class="nav-btn" data-tab="import">数据导入</button>
@@ -957,6 +956,9 @@
             </div>
             <div class="toolbar pager-bar">
               <div class="pager-controls">
+                <button class="secondary" id="ctPrev">上一页</button>
+                <span id="ctPage" class="tiny">1 / 1</span>
+                <button class="secondary" id="ctNext">下一页</button>
                 <button class="secondary export-ledger-btn" id="ctExport">导出</button>
               </div>
               <span id="ctTotal" class="ledger-total"></span>
@@ -1540,6 +1542,7 @@ function onCompanyChanged() {
   if (hint) hint.style.display = companyReady() ? "none" : "block";
   bankLedgerState.page = 1;
   invLedgerState.page = 1;
+  contractLedgerState.page = 1;
   document.getElementById('bankLedgerAccount').value = '';
   document.getElementById('bankLedgerProject').value = '';
   document.getElementById('bankLedgerCategory').value = '';
@@ -1642,6 +1645,8 @@ const CT_DIRECTION_LABEL = { sell: "销售合同", buy: "采购合同" };
 let contractList = [];
 let projectList = [];
 let projectStats = null, projectStatsRequest = 0;
+const contractLedgerState = { page: 1, pages: 1, total: 0 };
+let contractLedgerRequest = 0;
 
 async function loadProjects() {
   const company = currentCompanyId;
@@ -1661,7 +1666,7 @@ async function loadProjects() {
 }
 
 function contractLedgerParams() {
-  const params = new URLSearchParams({ company_id: String(currentCompanyId) });
+  const params = new URLSearchParams({ page: contractLedgerState.page, company_id: String(currentCompanyId) });
   const dir = document.getElementById("ctDirFilter").value;
   const status = document.getElementById("ctStatusFilter").value;
   const proj = document.getElementById("ctProjectFilter").value;
@@ -1676,16 +1681,28 @@ function contractLedgerParams() {
 }
 
 async function loadContracts() {
+  const company = currentCompanyId;
+  const request = ++contractLedgerRequest;
   try {
     const data = await api("/api/contracts?" + contractLedgerParams().toString());
+    if (company !== currentCompanyId || request !== contractLedgerRequest) return;
     contractList = data.contracts || [];
     const total = data.total || 0;
+    contractLedgerState.total = total;
+    contractLedgerState.pages = Math.max(1, Math.ceil(total / (data.page_size || 50)));
+    if (contractLedgerState.page > contractLedgerState.pages) {
+      contractLedgerState.page = contractLedgerState.pages;
+      return loadContracts();
+    }
+    document.getElementById("ctPage").textContent = contractLedgerState.page + " / " + contractLedgerState.pages;
     document.getElementById("ctTotal").textContent =
-      total > contractList.length ? `共 ${total} 份合同（当前显示前 ${contractList.length} 份）` : `共 ${total} 份合同`;
+      `共 ${total} 份合同` + (contractLedgerState.pages > 1 ? `（第 ${contractLedgerState.page}/${contractLedgerState.pages} 页）` : "");
   } catch (e) {
+    if (company !== currentCompanyId || request !== contractLedgerRequest) return;
     console.error(e);
     contractList = [];
     document.getElementById("ctTotal").textContent = "";
+    document.getElementById("ctPage").textContent = "1 / 1";
   }
   renderContracts();
 }
@@ -1747,15 +1764,22 @@ document.getElementById("ctRows").addEventListener("change", async e => {
     loadContracts(); loadDashboard();
   } catch (err) { alert("状态更新失败：" + err.message); }
 });
-document.getElementById("ctQuery").addEventListener("click", loadContracts);
-document.getElementById("ctKeyword").addEventListener("keydown", e => { if (e.key === "Enter") loadContracts(); });
+document.getElementById("ctQuery").addEventListener("click", () => { contractLedgerState.page = 1; loadContracts(); });
+document.getElementById("ctKeyword").addEventListener("keydown", e => { if (e.key === "Enter") { contractLedgerState.page = 1; loadContracts(); } });
 document.getElementById("ctReset").addEventListener("click", () => {
   document.getElementById("ctDirFilter").value = "";
   document.getElementById("ctCategoryFilter").value = "";
   document.getElementById("ctStatusFilter").value = "";
   document.getElementById("ctProjectFilter").value = "";
   document.getElementById("ctKeyword").value = "";
+  contractLedgerState.page = 1;
   loadContracts();
+});
+document.getElementById("ctPrev").addEventListener("click", () => {
+  if (contractLedgerState.page > 1) { contractLedgerState.page--; loadContracts(); }
+});
+document.getElementById("ctNext").addEventListener("click", () => {
+  if (contractLedgerState.page < contractLedgerState.pages) { contractLedgerState.page++; loadContracts(); }
 });
 document.getElementById("ctExport").addEventListener("click", async () => {
   try {
@@ -1828,6 +1852,7 @@ async function saveContractPayload(payload, idVal) {
   });
   document.getElementById('contractModal').dataset.reviewSaved = '1';
   document.getElementById("contractModal").classList.remove("open");
+  if (!idVal) contractLedgerState.page = 1;
   loadContracts(); loadDashboard(); loadBatches();
 }
 document.getElementById("saveContractBtn").addEventListener("click", async () => {

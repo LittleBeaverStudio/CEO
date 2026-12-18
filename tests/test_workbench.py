@@ -482,16 +482,11 @@ class WorkbenchTests(unittest.TestCase):
         self.post('/api/contracts', dict(name='导出合同', direction='sell', total_amount=1130,
                                          counterparty=PARTY, document_id=recognized['document_id']))
         self.post('/api/contracts', dict(name='无原件合同', direction='buy', total_amount=200))
-        from backend import api_server
-        original_limit = api_server.CONTRACTS_LIST_LIMIT
-        api_server.CONTRACTS_LIST_LIMIT = 1
-        try:
-            normal = self.get('/api/contracts')
-            exported = self.get('/api/contracts', export=1)
-        finally:
-            api_server.CONTRACTS_LIST_LIMIT = original_limit
-        self.assertEqual(len(normal['contracts']), 1)
+        normal = self.get('/api/contracts', page=1, page_size=10)
+        exported = self.get('/api/contracts', export=1, page=2, page_size=10)
+        self.assertEqual(len(normal['contracts']), 2)
         self.assertNotIn('document_path', normal['contracts'][0])
+        self.assertEqual((normal['total'], normal['page'], normal['page_size']), (2, 1, 10))
         self.assertEqual(exported['total'], 2)
         self.assertEqual(len(exported['contracts']), 2)
         by_name = {c['name']: c for c in exported['contracts']}
@@ -501,6 +496,21 @@ class WorkbenchTests(unittest.TestCase):
         self.assertTrue(path.is_file())
         self.assertEqual(path.read_bytes(), raw)
         self.assertEqual(by_name['无原件合同']['document_path'], '')
+
+    def test_contract_ledger_pagination(self):
+        created = [self.post('/api/contracts', dict(name=f'分页合同{i:02d}', direction='sell', total_amount=100 + i))['contract']['id']
+                   for i in range(12)]
+        first = self.get('/api/contracts', page=1, page_size=10)
+        second = self.get('/api/contracts', page=2, page_size=10)
+        self.assertEqual(first['total'], 12)
+        self.assertEqual((first['page'], first['page_size']), (1, 10))
+        self.assertEqual((second['page'], second['page_size']), (2, 10))
+        self.assertEqual(len(first['contracts']), 10)
+        self.assertEqual(len(second['contracts']), 2)
+        self.assertTrue({c['id'] for c in first['contracts']}.isdisjoint({c['id'] for c in second['contracts']}))
+        exported = self.get('/api/contracts', export=1)
+        self.assertEqual(len(exported['contracts']), 12)
+        self.assertEqual({c['id'] for c in exported['contracts']}, set(created))
 
     def test_document_storage_grouped_by_kind_and_company(self):
         import sqlite3
