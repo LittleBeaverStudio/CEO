@@ -26,13 +26,13 @@ HEADER_RULES: list[tuple[str, list[str]]] = [
     ("credit_amount", ["贷方金额", "贷方发生额", "转入金额", "收入金额", "收入", "贷方", "收款金额"]),
     ("signed_amount", ["交易金额", "发生金额", "发生额", "金额", "交易金额(元)"]),
     ("balance", ["交易后余额", "账户余额", "余额"]),
-    ("counterparty_name", ["对方单位", "对方账号名称", "对方户名", "对方名称", "对方账户名", "对方", "收款方户名", "付款方户名"]),
-    ("counterparty_account", ["对方账号", "对方账户"]),
-    ("counterparty_bank", ["对方开户行", "对方行名", "对方行号"]),
-    ("payer_name", ["付款人名称", "付款人户名", "付款人"]),
-    ("payer_account", ["付款人账号", "付款人账户"]),
-    ("payee_name", ["收款人名称", "收款人户名", "收款人"]),
-    ("payee_account", ["收款人账号", "收款人账户"]),
+    ("counterparty_name", ["对方单位名称", "对方单位", "对方账号名称", "对方账户名称", "对方户名", "对方名称", "对方账户名", "对手方名称", "对手户名", "交易对手名称", "对手方", "对方"]),
+    ("counterparty_account", ["对方银行账号", "对方账号", "对方账户", "对手方账号", "对手账号"]),
+    ("counterparty_bank", ["对方开户行", "对方行名", "对方行号", "对手方银行"]),
+    ("payer_name", ["付款人名称", "付款人户名", "付款方名称", "付款方户名", "付款账户名称", "付款户名", "付款人", "付款方"]),
+    ("payer_account", ["付款人账号", "付款人账户", "付款方账号", "付款账号"]),
+    ("payee_name", ["收款人名称", "收款人户名", "收款方名称", "收款方户名", "收款账户名称", "收款户名", "收款人", "收款方"]),
+    ("payee_account", ["收款人账号", "收款人账户", "收款方账号", "收款账号"]),
     ("summary", ["摘要", "客户附言", "附言", "备注", "用途摘要"]),
     ("purpose", ["用途"]),
     ("biz_type", ["业务类型", "交易类型", "业务种类"]),
@@ -174,6 +174,9 @@ def map_header_columns(header: list[str]) -> dict[str, int]:
                 for idx, head in enumerate(normalized):
                     if idx in used or not head:
                         continue
+                    if field in {"counterparty_name", "payer_name", "payee_name"} and mode != "eq":
+                        if not any(word in head for word in ("户名", "名称", "姓名", "全称", "单位")):
+                            continue
                     hit = head == cand_norm if mode == "eq" else (
                         head.startswith(cand_norm) if mode == "startswith" else cand_norm in head
                     )
@@ -348,14 +351,7 @@ def build_record(row: list[Any], col_map: dict[str, int], fmt: str) -> dict[str,
     counterparty_name = text("counterparty_name")
     counterparty_account = text("counterparty_account")
     counterparty_bank = text("counterparty_bank")
-    if fmt == "中国银行":
-        # 往账（付）看收款人，来账（收）看付款人
-        if direction == "out":
-            counterparty_name = counterparty_name or text("payee_name")
-            counterparty_account = counterparty_account or text("payee_account")
-        else:
-            counterparty_name = counterparty_name or text("payer_name")
-            counterparty_account = counterparty_account or text("payer_account")
+    other_side = "payee" if direction == "out" else "payer"
 
     # 摘要与用途
     summary = text("summary")
@@ -376,8 +372,14 @@ def build_record(row: list[Any], col_map: dict[str, int], fmt: str) -> dict[str,
         "direction_source": direction_source,
         "amount": round(amount, 2),
         "balance_after": balance_after,
-        "counterparty_name": counterparty_name,
-        "counterparty_account": counterparty_account,
+        "counterparty_name": counterparty_name or text(other_side + "_name"),
+        "counterparty_account": counterparty_account or text(other_side + "_account"),
+        "named_counterparty": counterparty_name,
+        "named_counterparty_account": counterparty_account,
+        "payer_name": text("payer_name"),
+        "payee_name": text("payee_name"),
+        "payer_account": text("payer_account"),
+        "payee_account": text("payee_account"),
         "counterparty_bank": counterparty_bank,
         "summary": summary,
         "purpose": purpose,

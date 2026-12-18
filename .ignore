@@ -1,0 +1,128 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.workbuddy/
+
+# Local application data and logs
+backend/data/
+backend/logs/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Generated desktop build output
+build/
+dist/
+dist_installer/
+
+# Temporary test files
+~$*
+*.tmp
+*.bak
+
+
+# ============================================================
+# 以下为 Agent 上下文预算补充（由批量脚本追加，与上方原规则合并）
+# ============================================================
+
+# ---- 构建 / 打包产物 ----
+build/
+build_bak_*/
+build_old_*/
+build_v*/
+dist/
+dist_*/
+.pkgtest*/
+output/
+artifacts/
+shots/
+converted/
+backups/
+*.spec.bak
+installer.generated.nsi
+
+# ---- 缓存与依赖 ----
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+node_modules/
+.npm/
+
+# ---- 运行数据 / 日志 ----
+data/
+backend/data/
+logs/
+backend/logs/
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+state.db*
+state.key
+*.key
+*.pem
+secrets.json
+*credential*.json
+api_key*.txt
+.env
+.env.*
+
+# ---- 浏览器 / 临时会话数据 ----
+browser-profile/
+
+# ---- 虚拟环境 ----
+.venv/
+venv/
+env/
+
+# ---- 二进制与压缩包 ----
+*.exe
+*.msi
+*.dll
+*.so
+*.pyd
+*.whl
+*.zip
+*.tar
+*.gz
+*.7z
+*.rar
+
+# ---- 第三方压缩 JS ----
+*.min.js
+
+# ---- 锁文件 ----
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+poetry.lock
+Pipfile.lock
+
+# ---- 编辑器 / 系统 ----
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# 刻意不全局排除：*.pdf / *.xlsx / *.md / 图片
+# 原因：tests/samples、example_data、案例表格是回归输入；已跟踪的运行资源需保留。
+# 各项目若有独立版本化的 skill/ 仓库，沿用原 .gitignore 的规则。
+
+# ---- 本项目本地资料 / 临时产物（不随代码仓库提交）----
+microsoft_store_v*/
+generated-images/
+tmp_contract_text/
+tmp_*/
+合同/
+公众号文章/
+backend/etax_bak_*/
+.claude/
+.zcode/
+/*.png

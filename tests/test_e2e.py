@@ -11,7 +11,7 @@ import tempfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-ROOT = Path(r"D:\python\首席执行官")
+ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 TMP = Path(tempfile.mkdtemp(prefix="ceo_test_"))
@@ -20,7 +20,7 @@ os.environ["CEO_API_PORT"] = "8878"  # 允许 backend 默认目录判定放行�
 
 from openpyxl import Workbook
 
-from backend import config, engine, importer
+from backend import ai_layer, config, engine, importer
 from backend.api_server import init_db
 
 DB = str(config.get_db_path())
@@ -225,6 +225,97 @@ print(f"发票再导：新增 {issue_again['inserted']}，更新 {issue_again['u
 dash_rerun = engine.build_dashboard(DB)
 assert abs(dash_rerun["aging"]["total_receivable"] - expected_receivable) < 0.01
 print("重复导入后引擎数值不变 ✔")
+
+# ---- v1.1.1 项目盈亏三口径（合同 / 发票 / 资金）----
+print("\n== 5.6 项目盈亏三口径 ==")
+import sqlite3 as _sq
+_conn = _sq.connect(DB)
+_conn.execute(
+    "INSERT INTO projects (company_id, name, note, created_at) VALUES (1, '项目一', '', ?)",
+    (datetime.now().isoformat(timespec="seconds"),))
+_conn.execute(
+    "INSERT INTO projects (company_id, name, note, created_at) VALUES (1, '项目二', '', ?)",
+    (datetime.now().isoformat(timespec="seconds"),))
+_pid1 = _conn.execute("SELECT id FROM projects WHERE name='项目一'").fetchone()[0]
+_pid2 = _conn.execute("SELECT id FROM projects WHERE name='项目二'").fetchone()[0]
+_contract_rows = [
+    # (name, direction, amount, sign_days_ago, status, project_id)
+    ("项目一销售合同", "sell", 400000, 60, "active", _pid1),
+    ("项目一采购合同", "buy", 120000, 50, "active", _pid1),
+    ("项目二销售合同", "sell", 300000, 90, "active", _pid2),
+    ("项目二终止合同", "sell", 100000, 80, "terminated", _pid2),
+]
+for _name, _dir, _amt, _ago, _status, _pid in _contract_rows:
+    _conn.execute(
+        "INSERT INTO contracts (company_id, contract_no, name, direction, counterparty,"
+        " total_amount, sign_date, status, project_id, created_at, updated_at)"
+        " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (f"HT-{_ago}", _name, _dir, "对方单位", _amt,
+         (today - timedelta(days=_ago)).isoformat(), _status, _pid,
+         datetime.now().isoformat(timespec="seconds"),
+         datetime.now().isoformat(timespec="seconds")))
+_conn.commit()
+_conn.close()
+
+_stats = engine.build_project_stats(DB, 1)
+_by_name = {p["name"]: p for p in _stats["projects"]}
+_p1, _p2 = _by_name["项目一"], _by_name["项目二"]
+# 合同口径：项目一 40万−12万=28万；项目二 30万（终止的 10 万单列不计入）
+assert abs(_p1["contract_sell"] - 400000) < 0.01 and abs(_p1["contract_buy"] - 120000) < 0.01
+assert abs(_p1["gross_contract"] - 280000) < 0.01
+assert abs(_p2["contract_sell"] - 300000) < 0.01 and abs(_p2["gross_contract"] - 300000) < 0.01
+assert abs(_p2["contract_terminated"] - 100000) < 0.01
+# 发票口径：项目一 开票35万/成本票0；项目二 开票30万/成本票12万
+assert abs(_p1["invoiced_issue"] - 350000) < 0.01 and abs(_p1["invoiced_receive"]) < 0.01
+assert abs(_p2["invoiced_issue"] - 300000) < 0.01 and abs(_p2["invoiced_receive"] - 120000) < 0.01
+# 资金口径：客户B 15万回款匹配 → 项目一 cash_in=15万；成本票均未匹配 → cash_out=0
+assert abs(_p1["cash_in"] - 150000) < 0.01 and abs(_p1["cash_out"]) < 0.01
+assert abs(_p2["cash_in"]) < 0.01 and abs(_p2["cash_out"]) < 0.01
+# 未挂项目（客户D 8万 + 丁服务商 3万；v1.1.2 资金口径按流水行归属：
+# 无匹配也无手工挂靠的流水进未挂 —— 甲公司收款 380000×4 + 戊公司 66000，付款 350000×4）
+_un = _stats["unassigned"]
+assert abs(_un["invoiced_issue"] - 80000) < 0.01 and abs(_un["invoiced_receive"] - 30000) < 0.01
+assert abs(_un["cash_in"] - (380000 * 4 + 66000)) < 0.01, _un
+assert abs(_un["cash_out"] - (350000 * 4)) < 0.01, _un
+# 月度序列合计 = 总额（不依赖样例日期是否跨月）
+_m = engine.build_project_stats(DB, 1, project_name="项目一")["monthly"]
+assert abs(sum(x["contract_sell"] for x in _m) - 400000) < 0.01
+assert abs(sum(x["contract_buy"] for x in _m) - 120000) < 0.01
+assert abs(sum(x["invoiced_issue"] for x in _m) - 350000) < 0.01
+assert abs(sum(x["cash_in"] for x in _m) - 150000) < 0.01
+print(f"项目一 = {_p1}")
+print(f"项目二 = {_p2}")
+print(f"未挂项目 = {_un}")
+print(f"项目一月度序列 {len(_m)} 个月，合计核对一致 ✔")
+
+# v1.1.2 手工挂靠：银行流水行直接挂项目 → 优先于自动匹配；invoice project_id 优先于文本
+import sqlite3 as _sq2
+_conn2 = _sq2.connect(DB)
+# 把戊公司那笔 66000 收款手工挂到 项目一；把甲公司一笔 380000 收款手工挂到 项目二
+_row_66000 = _conn2.execute(
+    "SELECT id FROM bank_txns WHERE counterparty='戊公司' AND amount=66000").fetchone()[0]
+_row_380000 = _conn2.execute(
+    "SELECT id FROM bank_txns WHERE counterparty='甲公司' AND amount=380000 LIMIT 1").fetchone()[0]
+_conn2.execute("UPDATE bank_txns SET project_id=? WHERE id=?", (_pid1, _row_66000))
+_conn2.execute("UPDATE bank_txns SET project_id=? WHERE id=?", (_pid2, _row_380000))
+# 给客户D 那张 8 万发票手工挂 项目二（文本为空，仅 project_id）
+_conn2.execute(
+    "UPDATE invoice_rows SET project_id=? WHERE counterparty='客户D公司'", (_pid2,))
+_conn2.commit()
+_conn2.close()
+_s2 = engine.build_project_stats(DB, 1)
+_by2 = {p["name"]: p for p in _s2["projects"]}
+assert abs(_by2["项目一"]["cash_in"] - (150000 + 66000)) < 0.01, _by2["项目一"]
+assert abs(_by2["项目二"]["cash_in"] - 380000) < 0.01, _by2["项目二"]
+assert abs(_by2["项目二"]["invoiced_issue"] - (300000 + 80000)) < 0.01, _by2["项目二"]
+assert abs(_s2["unassigned"]["cash_in"] - (380000 * 3)) < 0.01, _s2["unassigned"]
+print(f"手工挂靠后 项目一 cash_in={_by2['项目一']['cash_in']:,.0f} 项目二 cash_in={_by2['项目二']['cash_in']:,.0f} ✔")
+print("手工挂项目优先于自动匹配、invoice project_id 优先于文本 ✔")
+
+# AI 上下文应包含三口径项目盈亏
+_ctx, _labels, _ = ai_layer.build_anonymized_context(DB, 1)
+assert _ctx["项目盈亏（合同/发票/资金三口径）"], "AI 上下文应包含项目盈亏三口径"
+print("AI 上下文含项目盈亏三口径 ✔")
 
 # 无项目字段时项目卡应隐藏
 print("\n== 6. 无项目字段回退 ==")

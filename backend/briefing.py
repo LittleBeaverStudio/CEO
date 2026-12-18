@@ -115,8 +115,12 @@ _weekly_state = {"last_run_week": ""}
 
 def weekly_briefing_loop(db_path: str) -> None:
     """每小时自检一次：进入新的一周且为周一上午 8-11 点窗口时自动生成周报。"""
+    import logging
+    import sqlite3
     import threading
     import time
+
+    logger = logging.getLogger(__name__)
 
     def runner() -> None:
         while True:
@@ -125,11 +129,22 @@ def weekly_briefing_loop(db_path: str) -> None:
                 week_key = current_week_key(now)
                 if (now.weekday() == 0 and 8 <= now.hour < 11
                         and _weekly_state["last_run_week"] != week_key):
-                    result = generate_briefing(db_path)
-                    if not result.get("cached"):
+                    # 每家公司各出一份周报，不再写死 company_id=1
+                    with sqlite3.connect(db_path) as conn:
+                        company_ids = [row[0] for row in
+                                       conn.execute("SELECT id FROM companies ORDER BY id").fetchall()]
+                    failed = 0
+                    for company_id in company_ids:
+                        try:
+                            generate_briefing(db_path, company_id=company_id)
+                        except Exception:
+                            failed += 1
+                            logger.exception("自动周报生成失败（company_id=%s）", company_id)
+                    # 全部成功（或命中缓存）才记周次；有失败下周窗口前的下一轮重试
+                    if not failed:
                         _weekly_state["last_run_week"] = week_key
             except Exception:
-                pass
+                logger.exception("自动周报调度异常")
             time.sleep(1800)
 
     threading.Thread(target=runner, daemon=True).start()

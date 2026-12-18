@@ -295,6 +295,23 @@ _webview_window = None
 _tray_ok = False
 
 
+def _set_app_user_model_id() -> None:
+    """任务栏按应用分组（v1.2.5）。
+
+    不设 AppUserModelID 时，Windows 会把窗口归到宿主进程（python.exe 或安装路径）下，
+    任务栏/快速启动栏就可能显示 Python 的图标而不是 app.ico；固定到任务栏后也容易
+    指向旧的宿主图标。
+    """
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LittleBeaver.CEO")
+    except Exception:
+        pass
+
+
 def _set_window_icon_native() -> bool:
     """把原生窗口的图标换成 app.ico（pywebview 默认用 python.exe 的图标）。
 
@@ -330,13 +347,13 @@ def _set_window_icon_native() -> bool:
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
             if wpid.value != pid:
                 return True
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length <= 0:
+            # v1.2.5：不再要求标题严格等于应用名。WebView2 的顶层窗口在页面 <title>
+            # 变化时会短暂改名，按标题匹配容易整轮错过；改成"本进程 + 可见 + 有标题"。
+            if not user32.IsWindowVisible(hwnd):
                 return True
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            if buf.value == APP_DISPLAY_NAME:
-                targets.append(hwnd)
+            if user32.GetWindowTextLengthW(hwnd) <= 0:
+                return True
+            targets.append(hwnd)
             return True
 
         user32.EnumWindows(enum_proc(_cb), 0)
@@ -448,6 +465,7 @@ def select_port_and_prepare() -> None:
 
 
 def main() -> None:
+    _set_app_user_model_id()
     select_port_and_prepare()
     from backend.api_server import SERVER_PORT, app, init_db, start_heartbeat_watchdog  # noqa: E402
 
@@ -456,7 +474,9 @@ def main() -> None:
     class ServerThread(threading.Thread):
         def __init__(self) -> None:
             super().__init__(daemon=False)
-            self._server = make_server("0.0.0.0", SERVER_PORT, app, threaded=True)
+            # 默认只监听本机回环；确需局域网访问时显式设 CEO_API_HOST=0.0.0.0。
+            # 全部 API 无鉴权，监听局域网等于把流水/发票数据开放给同网段设备。
+            self._server = make_server(os.environ.get("CEO_API_HOST", "127.0.0.1"), SERVER_PORT, app, threaded=True)
 
         def run(self) -> None:
             self._server.serve_forever()
@@ -547,7 +567,33 @@ def main() -> None:
     launcher.wait_forever()
 
 
+def _run_etax_job() -> int:
+    """v1.2.4：电子税务局采集子进程入口。
+
+    打包后由 exe 自身以 `--etax-job <job_dir>` 拉起，必须在 main() 之前分流：
+    不起 Flask、不建托盘、不开窗口，否则采集子进程会和主服务抢端口。
+    """
+    idx = sys.argv.index("--etax-job")
+    job_dir = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else ""
+    if not job_dir:
+        return 2
+    os.environ.setdefault("CEO_APP_HOME", str(get_app_home()))
+    # windowed 打包后子进程没有 stdout/stderr（均为 None），日志改写入任务目录，
+    # 便于排障；父进程写的是同一个文件，两个句柄互不干扰。
+    try:
+        log_file = open(Path(job_dir) / "log.txt", "a", encoding="utf-8", buffering=1)
+        sys.stdout = log_file
+        sys.stderr = log_file
+    except OSError:
+        pass
+    from backend.etax import runner  # noqa: E402
+
+    return runner.main(["--job", job_dir])
+
+
 if __name__ == "__main__":
+    if "--etax-job" in sys.argv:
+        raise SystemExit(_run_etax_job())
     try:
         main()
     except SystemExit:

@@ -16,7 +16,10 @@ from pathlib import Path
 APP_DISPLAY_NAME = "首席执行官"
 APP_INTERNAL_NAME = "littlebeaver_ceo"
 SERVICE_NAME = "ceo-assistant"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.4.4"
+CONTRACT_MAX_MB = 100
+CONTRACT_MAX_BYTES = CONTRACT_MAX_MB * 1024 * 1024
+CONTRACT_MAX_PDF_PAGES = 150
 
 # v1.0.2 改名前的旧数据目录名（迁移源）
 LEGACY_APP_DISPLAY_NAME = "小河狸首席执行官"

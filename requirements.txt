@@ -6,3 +6,10 @@ pystray>=0.19
 Pillow>=10.0
 pyinstaller>=6.0 ; python_version >= "3.11"
 pywebview>=5.0
+PyMuPDF>=1.24
+pypdfium2>=4.30
+pypdf>=5.0
+rapidocr-onnxruntime>=1.4
+numpy>=1.26
+playwright>=1.40
+pdfplumber>=0.11

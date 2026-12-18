@@ -24,94 +24,72 @@ from typing import Any
 from backend import engine
 
 # 每个厂商都是 OpenAI 兼容协议：base_url + "/chat/completions"
-# group 仅用于前端下拉分组；models 是"建议列表"，实际可用型号以 /models 拉取为准
+# group 用于前端分组，型号由当前接口返回。
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "agnes": {
         "label": "Agnes AI",
         "group": "国内",
         "base_url": "https://apihub.agnes-ai.com/v1",
-        "default_model": "agnes-3.0-flash",
-        "models": ["agnes-3.0-flash", "agnes-2.5-flash", "agnes-2.5-pro-alpha"],
         "hint": "Base URL 必须是 apihub.agnes-ai.com/v1（旧文档的 api.agnes-ai.com 会返回 404）",
     },
     "deepseek": {
         "label": "DeepSeek 深度求索",
         "group": "国内",
         "base_url": "https://api.deepseek.com/v1",
-        "default_model": "deepseek-chat",
-        "models": ["deepseek-chat", "deepseek-reasoner"],
-        "hint": "Key 在 platform.deepseek.com 创建；deepseek-chat 便宜够用",
+        "hint": "Key 在 platform.deepseek.com 创建",
     },
     "kimi": {
         "label": "Kimi 月之暗面",
         "group": "国内",
         "base_url": "https://api.moonshot.cn/v1",
-        "default_model": "moonshot-v1-8k",
-        "models": ["moonshot-v1-8k", "moonshot-v1-32k", "kimi-latest", "kimi-k2-0905-preview"],
         "hint": "Key 在 platform.moonshot.cn 创建",
     },
     "zhipu": {
         "label": "智谱 GLM",
         "group": "国内",
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
-        "default_model": "glm-4-flash",
-        "models": ["glm-4-flash", "glm-4-air", "glm-4-plus", "glm-4.5", "glm-4.5-air"],
         "hint": "注意 Base URL 是 /api/paas/v4，不是 /v1",
     },
     "minimax": {
         "label": "MiniMax",
         "group": "国内",
         "base_url": "https://api.minimaxi.com/v1",
-        "default_model": "MiniMax-Text-01",
-        "models": ["MiniMax-Text-01", "MiniMax-M1", "abab6.5s-chat"],
         "hint": "若提示路径不存在，把 Base URL 换成 https://api.minimax.chat/v1 再试",
     },
     "qwen": {
         "label": "通义千问（阿里云百炼）",
         "group": "国内",
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "default_model": "qwen-plus",
-        "models": ["qwen-plus", "qwen-turbo", "qwen-max", "qwen-long"],
         "hint": "用阿里云百炼的 API Key（sk- 开头），走 compatible-mode 兼容接口",
     },
     "doubao": {
         "label": "豆包（火山方舟）",
         "group": "国内",
         "base_url": "https://ark.cn-beijing.volces.com/api/v3",
-        "default_model": "doubao-seed-1-6-250615",
-        "models": ["doubao-seed-1-6-250615", "doubao-1-5-pro-32k-250115"],
         "hint": "也可把模型填成控制台里的接入点 ID（ep-xxxx）",
     },
     "siliconflow": {
         "label": "硅基流动 SiliconFlow",
         "group": "国内",
         "base_url": "https://api.siliconflow.cn/v1",
-        "default_model": "Qwen/Qwen2.5-7B-Instruct",
-        "models": ["Qwen/Qwen2.5-7B-Instruct", "deepseek-ai/DeepSeek-V3"],
         "hint": "聚合平台，一个 Key 可调多家开源模型",
     },
     "openai": {
         "label": "OpenAI",
         "group": "海外",
         "base_url": "https://api.openai.com/v1",
-        "default_model": "gpt-4o-mini",
-        "models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"],
         "hint": "国内网络通常需要代理",
     },
     "ollama": {
         "label": "Ollama（本机离线）",
         "group": "本地",
         "base_url": "http://127.0.0.1:11434/v1",
-        "default_model": "qwen2.5:7b",
-        "models": ["qwen2.5:7b", "llama3.1:8b"],
         "hint": "API Key 随便填（如 ollama），模型名用 ollama list 里的名字",
     },
     "openai_compatible": {
         "label": "自定义（OpenAI 兼容）",
         "group": "自定义",
         "base_url": "",
-        "default_model": "",
-        "models": [],
         "hint": "填任何 OpenAI 兼容网关的 Base URL（一般以 /v1 结尾）",
     },
 }
@@ -137,93 +115,60 @@ def normalize_base_url(provider: str, url: str | None) -> str:
     return value
 
 
-def _normalize_model(provider: str, model: str | None) -> str:
-    value = (model or "").strip()
-    # 厂商下线的旧模型名自动升级（v1.0.4：agnes-chat-latest 已不存在，会报 model not found）
-    legacy = {("agnes", "agnes-chat-latest"): "agnes-3.0-flash",
-              ("agnes", "agnes-2.5"): "agnes-2.5-flash"}
-    if (provider, value) in legacy:
-        value = legacy[(provider, value)]
-    return value or str(PROVIDER_PRESETS.get(provider, {}).get("default_model") or "")
-
-
-# ---------------------------------------------------------------------------
-# 配置读取：sources.json 优先级低于环境变量 Key
-# ---------------------------------------------------------------------------
-
 def read_sources_config(db_path: str) -> dict[str, Any]:
     from backend.config import get_sources_json_path
     cfg: dict[str, Any] = {}
-    path = get_sources_json_path()
-    if path.is_file():
-        try:
-            cfg = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            cfg = {}
     conn = sqlite3.connect(db_path)
     try:
         row = conn.execute("SELECT value FROM settings WHERE key='ai'").fetchone()
     finally:
         conn.close()
-    if row:
-        try:
-            stored = json.loads(row[0])
-            for k, v in stored.items():
-                cfg.setdefault(k, v)
-        except ValueError:
-            pass
+    try:
+        path = get_sources_json_path()
+        cfg = json.loads(row[0]) if row else json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, ValueError):
+        cfg = {}
     cfg.setdefault("provider", "agnes")
     if cfg["provider"] not in PROVIDER_PRESETS:
         cfg["provider"] = "openai_compatible"
     cfg["base_url"] = normalize_base_url(cfg["provider"], cfg.get("base_url"))
-    cfg["model"] = _normalize_model(cfg["provider"], cfg.get("model"))
-    # v1.0.5：界面里保存的 Key 优先于环境变量。
-    # 之前环境变量优先，用户在新界面填了 Key 却仍用系统里那把旧的（失效时极难排查）。
+    cfg["model"] = (cfg.get("model") or "").strip()
     saved_key = (cfg.get("api_key") or "").strip()
-    env_key = os.environ.get("AGNES_API_KEY") or os.environ.get("CEO_LLM_API_KEY") or ""
+    env_key = (os.environ.get("CEO_LLM_API_KEY") or "") if row and "api_key" not in cfg else ""
+    if not env_key and "api_key" not in cfg and cfg["provider"] == "agnes" and cfg["base_url"] == PROVIDER_PRESETS["agnes"]["base_url"]:
+        env_key = os.environ.get("AGNES_API_KEY") or ""
     cfg["api_key"] = saved_key or env_key
     cfg["api_key_source"] = "saved" if saved_key else ("env" if env_key else "")
     cfg["anonymize"] = bool(cfg.get("anonymize", False))
-    cfg["enabled"] = bool(cfg.get("api_key") and cfg.get("base_url") and cfg.get("model"))
+    cfg["enabled"] = bool(cfg["api_key"] and cfg["base_url"] and cfg["model"])
     return cfg
 
 
+def config_for_request(saved, payload):
+    provider = payload.get("provider") or saved["provider"]
+    if provider not in PROVIDER_PRESETS:
+        provider = "openai_compatible"
+    base = payload.get("base_url") or (saved["base_url"] if provider == saved["provider"] else None)
+    base_url = normalize_base_url(provider, base)
+    same_endpoint = provider == saved["provider"] and base_url == saved["base_url"]
+    key = (payload.get("api_key") or "").strip()
+    if not key or "*" in key:
+        key = saved["api_key"] if same_endpoint else ""
+    model = payload.get("model", saved["model"] if same_endpoint else "") or ""
+    return dict(provider=provider, base_url=base_url, model=model.strip(),
+                api_key=key, anonymize=bool(payload.get("anonymize", saved["anonymize"])))
+
+
 def save_ai_config(db_path: str, cfg: dict[str, Any]) -> dict[str, Any]:
-    """保存 AI 配置到 settings（api_key 若为空/掩码则保留原值）。"""
-    old = read_sources_config(db_path)
-    provider = cfg.get("provider") or old.get("provider") or "agnes"
-    payload = {
-        "provider": provider,
-        "base_url": normalize_base_url(provider, cfg.get("base_url")),
-        "model": _normalize_model(provider, cfg.get("model")),
-        "anonymize": bool(cfg.get("anonymize", old.get("anonymize", False))),
-    }
-    conn = sqlite3.connect(db_path)
-    try:
-        # v1.0.4 修复：前端 Key 框每次都是空的，之前"留空保存"会把已存 Key 清掉。
-        # 这里显式读出库里原值，留空/掩码时写回，避免用户以为保存了其实被抹掉。
-        stored_key = ""
-        row = conn.execute("SELECT value FROM settings WHERE key='ai'").fetchone()
-        if row:
-            try:
-                stored_key = (json.loads(row[0]) or {}).get("api_key") or ""
-            except ValueError:
-                stored_key = ""
-        new_key = (cfg.get("api_key") or "").strip()
-        if new_key and "*" not in new_key:
-            payload["api_key"] = new_key
-        elif stored_key:
-            payload["api_key"] = stored_key
+    payload = config_for_request(read_sources_config(db_path), cfg)
+    with sqlite3.connect(db_path) as conn:
         conn.execute(
             "INSERT INTO settings (key, value) VALUES ('ai', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (json.dumps(payload, ensure_ascii=False),),
         )
-        conn.commit()
-    finally:
-        conn.close()
     result = read_sources_config(db_path)
-    result["api_key"] = (result["api_key"][:4] + "****") if result["api_key"] else ""
+    result["api_key"] = "****" if result["api_key"] else ""
     return result
 
 
@@ -339,14 +284,14 @@ def _short_reason(exc: Exception) -> str:
     return str(exc) or exc.__class__.__name__
 
 
-def _chat_completion(cfg: dict[str, Any], messages: list[dict[str, str]],
-                     timeout: int = 45, max_tokens: int | None = None) -> str:
+def _chat_completion(cfg: dict[str, Any], messages: list[dict[str, Any]],
+                     timeout: int = 45, max_tokens: int | None = None, temperature: float = 0.3) -> str:
     """OpenAI 兼容 chat/completions 调用（任何厂商预设 / 自定义 base_url）。"""
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
     payload: dict[str, Any] = {
         "model": cfg["model"],
         "messages": messages,
-        "temperature": 0.3,
+        "temperature": temperature,
     }
     if max_tokens:
         payload["max_tokens"] = max_tokens
@@ -359,43 +304,30 @@ def list_models(base_url: str, api_key: str, timeout: int = 20) -> dict[str, Any
     base = normalize_base_url("", base_url)
     if not base:
         return {"ok": False, "models": [], "message": "请先填 Base URL"}
+    if not api_key:
+        return {"ok": False, "models": [], "message": "请填写此厂商和接口地址对应的 API Key"}
     url = base.rstrip("/") + "/models"
     try:
         data = _http_json(url, api_key, None, timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - 统一翻译
-        return {"ok": False, "models": [], "message": describe_http_error(exc, base)}
+        return {"ok": False, "models": [], "message": describe_http_error(exc, base).replace(api_key, "****")}
     items = data.get("data") if isinstance(data, dict) else None
-    models = [str(m.get("id")) for m in (items or []) if isinstance(m, dict) and m.get("id")]
-    return {"ok": True, "models": models[:200], "message": f"共 {len(models)} 个模型"}
+    if not isinstance(items, list):
+        return {"ok": False, "models": [], "message": "接口未返回兼容的模型列表，可手动输入模型 ID"}
+    models = list(dict.fromkeys(str(m["id"]) for m in items if isinstance(m, dict) and m.get("id")))
+    return {"ok": True, "models": models, "message": f"共 {len(models)} 个模型"}
 
 
 def test_ai_config(db_path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """「测试连接」：用当前表单（未保存也可）发一次最小请求，返回可读结果。"""
     payload = payload or {}
-    saved = read_sources_config(db_path)
-    provider = payload.get("provider") or saved.get("provider") or "agnes"
-    if provider not in PROVIDER_PRESETS:
-        provider = "openai_compatible"
-    api_key = (payload.get("api_key") or "").strip()
-    if not api_key or "*" in api_key:
-        api_key = saved.get("api_key") or ""
-    raw_base = payload.get("base_url")
-    if not raw_base:
-        # 只有同一个厂商时才沿用已保存地址，否则用该厂商的预设（免得拿 Agnes 的地址打 DeepSeek）
-        raw_base = saved.get("base_url") if provider == saved.get("provider") else None
-    cfg = {
-        "provider": provider,
-        "base_url": normalize_base_url(provider, raw_base),
-        "model": _normalize_model(provider, payload.get("model") or (
-            saved.get("model") if provider == saved.get("provider") else None)),
-        "api_key": api_key,
-    }
+    cfg = config_for_request(read_sources_config(db_path), payload)
     if not cfg["base_url"]:
-        return {"ok": False, "message": "请先填 Base URL（或选一个厂商预设）"}
-    if not cfg["model"]:
-        return {"ok": False, "message": "请先填模型名（可点「拉取模型列表」选一个）"}
+        return {"ok": False, "message": "请先填 Base URL"}
     if not cfg["api_key"]:
-        return {"ok": False, "message": "请先填 API Key"}
+        return {"ok": False, "message": "请填写此厂商和接口地址对应的 API Key"}
+    if not cfg["model"]:
+        return list_models(cfg["base_url"], cfg["api_key"])
 
     started = time.time()
     try:
@@ -403,11 +335,11 @@ def test_ai_config(db_path: str, payload: dict[str, Any] | None = None) -> dict[
             cfg,
             [{"role": "user", "content": "回复两个字：连通"}],
             timeout=30,
-            max_tokens=32,
+            max_tokens=256,
         )
     except Exception as exc:  # noqa: BLE001
         elapsed = int((time.time() - started) * 1000)
-        result = {"ok": False, "message": describe_http_error(exc, cfg["base_url"]),
+        result = {"ok": False, "message": describe_http_error(exc, cfg["base_url"]).replace(cfg["api_key"], "****"),
                   "elapsed_ms": elapsed, "base_url": cfg["base_url"], "model": cfg["model"]}
         # 只有"模型名不对"这一类才顺手拉列表；401/404/网络不通再拉一次只会让用户多等
         if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 422):
@@ -467,6 +399,12 @@ def build_anonymized_context(db_path: str, company_id: int = 1,
         for a in dashboard.get("action_items", [])
     ]
 
+    # v1.1.1 三合一：项目盈亏三口径（合同/发票/资金），让 AI 能回答"某个项目赚了多少"
+    try:
+        project_stats = engine.build_project_stats(db_path, company_id)
+    except Exception:
+        project_stats = None
+
     ctx: dict[str, Any] = {
         "数据截至": dashboard.get("as_of") or "未导入",
         "当前现金": runway["start_cash"] if runway else None,
@@ -523,7 +461,8 @@ def build_anonymized_context(db_path: str, company_id: int = 1,
         },
         "本周要办": action_items,
         "收支趋势（近月）": dashboard.get("cash_trend", [])[-3:],
-        "项目盈利": dashboard.get("projects"),
+        "项目盈利（发票口径）": dashboard.get("projects"),
+        "项目盈亏（合同/发票/资金三口径）": project_stats,
     }
     if not anonymize:
         # 用真名时把"代称"这个键改掉，免得 LLM 看着别扭

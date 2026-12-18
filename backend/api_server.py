@@ -4,6 +4,7 @@
 - 页面/静态：/ （单文件 index.html）+ /assets/*
 - 基础：/api/health、/api/heartbeat、/api/shutdown
 - 导入：/api/import/bank、/api/import/invoice、/api/import/status、/api/import/clear
+- 合同项目（v1.1.1 三合一）：/api/projects、/api/contracts、/api/project-stats
 - 看板：/api/dashboard、/api/runway/what-if
 - 配置：/api/config/fixed-expenses、/api/config/expense-overrides、
         /api/config/engine（回收率+安全线）、/api/config/ai、/api/config/wecom
@@ -13,19 +14,26 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
+import re
+import zipfile
 import sqlite3
 import threading
 import time
+from collections import defaultdict
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from flask import Flask, jsonify, make_response, request, send_from_directory
+from werkzeug.utils import secure_filename
 
-from backend import ai_layer, briefing, engine, importer
+from backend import ai_layer, analytics, briefing, document_storage, engine, importer, business_data, tax_filing
 from backend.config import (
     APP_VERSION,
     SERVICE_NAME,
@@ -85,6 +93,7 @@ def init_db() -> None:
                 counterparty TEXT, summary TEXT, txn_ref TEXT,
                 unique_key TEXT,
                 dup_flag TEXT DEFAULT '',
+                project_id INTEGER,
                 imported_at TEXT,
                 batch_id INTEGER
             );
@@ -93,6 +102,7 @@ def init_db() -> None:
                 company_id INTEGER DEFAULT 1,
                 kind TEXT, inv_date TEXT, counterparty TEXT,
                 amount REAL, tax REAL, project TEXT DEFAULT '',
+                project_id INTEGER,
                 inv_no TEXT DEFAULT '',
                 unique_key TEXT,
                 imported_at TEXT,
@@ -141,6 +151,31 @@ def init_db() -> None:
                 company_id INTEGER DEFAULT 1,
                 week_key TEXT, content TEXT, mode TEXT, created_at TEXT
             );
+            CREATE TABLE IF NOT EXISTS projects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                company_id INTEGER DEFAULT 1,
+                name TEXT NOT NULL,
+                note TEXT DEFAULT '',
+                created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS contracts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                company_id INTEGER DEFAULT 1,
+                contract_no TEXT DEFAULT '',
+                name TEXT NOT NULL,
+                direction TEXT DEFAULT 'sell',
+                counterparty TEXT DEFAULT '',
+                total_amount REAL DEFAULT 0,
+                sign_date TEXT DEFAULT '',
+                period_start TEXT DEFAULT '',
+                period_end TEXT DEFAULT '',
+                status TEXT DEFAULT 'active',
+                project_id INTEGER,
+                notes TEXT DEFAULT '',
+                unique_key TEXT DEFAULT '',
+                created_at TEXT,
+                updated_at TEXT
+            );
             """
         )
         # 公司管理（照发票助手）：至少保留一个公司；默认公司 id=1
@@ -167,6 +202,9 @@ def init_db() -> None:
             ("expense_overrides", "expense_date", "ALTER TABLE expense_overrides ADD COLUMN expense_date TEXT DEFAULT ''"),
             ("briefings", "company_id", "ALTER TABLE briefings ADD COLUMN company_id INTEGER DEFAULT 1"),
             ("counterparty_aliases", "company_id", "ALTER TABLE counterparty_aliases ADD COLUMN company_id INTEGER DEFAULT 1"),
+            ("bank_txns", "project_id", "ALTER TABLE bank_txns ADD COLUMN project_id INTEGER"),
+            ("invoice_rows", "project_id", "ALTER TABLE invoice_rows ADD COLUMN project_id INTEGER"),
+            ("contracts", "unique_key", "ALTER TABLE contracts ADD COLUMN unique_key TEXT DEFAULT ''"),
         ]:
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if cols and col not in cols:
@@ -178,17 +216,76 @@ def init_db() -> None:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_invoice_rows_unique ON invoice_rows(company_id, unique_key)",
             "CREATE INDEX IF NOT EXISTS idx_invoice_rows_date ON invoice_rows(inv_date)",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_cp_alias_unique ON counterparty_aliases(company_id, alias)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_unique ON projects(company_id, name)",
+            "CREATE INDEX IF NOT EXISTS idx_contracts_company ON contracts(company_id)",
+            "CREATE INDEX IF NOT EXISTS idx_contracts_project ON contracts(project_id)",
+            "CREATE INDEX IF NOT EXISTS idx_bank_txns_project ON bank_txns(project_id)",
+            "CREATE INDEX IF NOT EXISTS idx_invoice_rows_project ON invoice_rows(project_id)",
+            "CREATE INDEX IF NOT EXISTS idx_contracts_unique ON contracts(company_id, unique_key)",
         ]:
             try:
                 conn.execute(ddl)
             except sqlite3.IntegrityError:
                 logger.warning("建唯一索引失败（历史数据存在重复 unique_key），去重仍由应用层保证")
+        business_data.init_schema(conn)
+        # v1.2.4 税务申报表（吸纳自小河狸发票助手）
+        tax_filing.ensure_schema(conn)
+        if not conn.execute("SELECT 1 FROM settings WHERE key='batch_attribution_v120'").fetchone():
+            from .batch_maintenance import backfill_document_batches
+            backfill_document_batches(conn)
+            conn.execute("INSERT INTO settings(key,value) VALUES('batch_attribution_v120','1')")
+        if not conn.execute("SELECT 1 FROM settings WHERE key='invoice_number_recovery_v119'").fetchone():
+            recovered = importer.recover_archived_invoice_numbers(conn, get_app_home() / 'data')
+            conn.execute("INSERT INTO settings(key,value) VALUES('invoice_number_recovery_v119',?)", (str(recovered),))
+        if not conn.execute("SELECT 1 FROM settings WHERE key='invoice_number_recovery_v120'").fetchone():
+            recovered = importer.recover_archived_invoice_numbers(conn, get_app_home() / 'data', keep_line_numbers=True)
+            conn.execute("INSERT INTO settings(key,value) VALUES('invoice_number_recovery_v120',?)", (str(recovered),))
+        if not conn.execute("SELECT 1 FROM settings WHERE key='invoice_number_recovery_v121'").fetchone():
+            recovered = importer.recover_invoice_numbers_by_tax(conn, get_app_home() / 'data')
+            conn.execute("INSERT INTO settings(key,value) VALUES('invoice_number_recovery_v121',?)", (str(recovered),))
+        # v1.3.0：一次性清理历史重复原件（同一发票同格式只留最新一份）
+        if not conn.execute("SELECT 1 FROM settings WHERE key='originals_dedup_v130'").fetchone():
+            deduped = business_data.dedup_invoice_originals(conn)
+            conn.execute("INSERT INTO settings(key,value) VALUES('originals_dedup_v130',?)", (str(deduped),))
         conn.commit()
+        # 原件归档：把旧版平铺在 data/documents 根目录的文件归到 类别/公司 子目录（幂等，失败不影响启动）
+        try:
+            moved_stats = document_storage.migrate_flat_files(conn, get_app_home())
+            if moved_stats.get("moved"):
+                logger.info("原件已按类别/公司归档 %s 个（缺失 %s，未入库文件留在原地 %s）",
+                            moved_stats["moved"], moved_stats.get("missing", 0), moved_stats.get("orphans", 0))
+        except Exception:
+            logger.exception("原件目录归类失败，文件保持原样")
     finally:
         conn.close()
 
 
+def _rebuild_legacy_invoices_once():
+    """v1.2.2 一次性迁移：重建早期按明细行导入的发票批次（有源文件且未被引用才重建）。"""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        if conn.execute("SELECT 1 FROM settings WHERE key='invoice_legacy_rebuild_v122'").fetchone():
+            return
+    finally:
+        conn.close()
+    try:
+        rebuilt = importer.rebuild_legacy_invoice_batches(DB_PATH, get_app_home() / 'data')
+    except Exception:
+        logger.exception("历史发票批次重建失败")
+        return
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('invoice_legacy_rebuild_v122',?)",
+                     (str(rebuilt),))
+        conn.commit()
+    finally:
+        conn.close()
+    if rebuilt:
+        logger.info("已按发票级重建 %s 个历史发票批次", rebuilt)
+
+
 init_db()  # 导入即建表/迁移：无论经启动器还是直接运行本模块，旧库都能补齐新增列
+_rebuild_legacy_invoices_once()
 
 
 # ---------------------------------------------------------------------------
@@ -196,11 +293,10 @@ init_db()  # 导入即建表/迁移：无论经启动器还是直接运行本模
 # ---------------------------------------------------------------------------
 
 def is_local_request() -> bool:
-    host = request.host.split(":")[0] if request.host else ""
-    if host in {"127.0.0.1", "localhost", "::1"}:
-        return True
-    remote = (request.remote_addr or "")[:9]
-    return remote in {"127.", "localhost"}
+    # 只看 remote_addr（客户端伪造不了）；不信任 request.host——
+    # 局域网内发 Host: 127.0.0.1 即可冒充本机，导致守卫被绕过。
+    remote = (request.remote_addr or "").lower()
+    return remote in {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
 
 
 # ---------------------------------------------------------------------------
@@ -393,9 +489,369 @@ def api_company_delete(company_id: int):
         if total <= 1:
             return jsonify({"success": False, "error": "至少保留一个公司"}), 400
         for table in ("bank_txns", "invoice_rows", "import_batches",
-                      "fixed_expenses", "expense_overrides", "briefings"):
+                      "fixed_expenses", "expense_overrides", "briefings",
+                      "contracts", "projects", "counterparty_aliases", "documents", "invoice_items", "invoice_aux",
+                      "business_links", "performance_nodes", "bank_accounts", "fund_categories",
+                      "invoice_usage_periods", "invoice_usage_records",
+                      "contract_categories", "contract_attachments", "contract_events"):
             conn.execute(f"DELETE FROM {table} WHERE company_id=?", (company_id,))
         conn.execute("DELETE FROM companies WHERE id=?", (company_id,))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"success": True})
+
+
+# ---------------------------------------------------------------------------
+# 合同项目（v1.1.1 三合一：合同台账核心 + 项目档案；数据按公司隔离）
+# ---------------------------------------------------------------------------
+
+CONTRACT_DIRECTIONS = ("sell", "buy")    # sell=销售（收入侧）/ buy=采购（成本侧）
+CONTRACT_STATUSES = ("active", "done", "terminated", "expired")
+CONTRACTS_LIST_LIMIT = 500
+
+
+@app.route("/api/projects", methods=["GET", "POST"])
+def api_projects():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        if request.method == "POST":
+            payload = request.get_json(silent=True) or {}
+            company_id = company_id_from()
+            name = (payload.get("name") or "").strip()
+            note = (payload.get("note") or "").strip()
+            if not name:
+                return jsonify({"success": False, "error": "请填写项目名称"}), 400
+            now_text = datetime.now().isoformat(timespec="seconds")
+            try:
+                if payload.get("id"):
+                    pid = int(payload["id"])
+                    if not conn.execute(
+                            "SELECT 1 FROM projects WHERE id=? AND company_id=?",
+                            (pid, company_id)).fetchone():
+                        return jsonify({"success": False, "error": "项目不存在"}), 404
+                    conn.execute("UPDATE projects SET name=?, note=? WHERE id=?", (name, note, pid))
+                    target_id = pid
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO projects (company_id, name, note, created_at) VALUES (?,?,?,?)",
+                        (company_id, name, note, now_text),
+                    )
+                    target_id = int(cur.lastrowid)
+                conn.commit()
+            except sqlite3.IntegrityError:
+                return jsonify({"success": False, "error": "本公司已有同名项目"}), 400
+            row = conn.execute(
+                "SELECT id, company_id, name, note FROM projects WHERE id=?", (target_id,)).fetchone()
+            return jsonify({"success": True, "project": dict(row)})
+        company_id = company_id_from()
+        rows = conn.execute(
+            "SELECT id, company_id, name, note, created_at FROM projects WHERE company_id=? ORDER BY id",
+            (company_id,)).fetchall()
+        return jsonify({"success": True, "projects": [dict(r) for r in rows]})
+    finally:
+        conn.close()
+
+
+@app.route("/api/projects/<int:project_id>", methods=["DELETE"])
+def api_project_delete(project_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        company_id = company_id_from()
+        if not conn.execute("SELECT 1 FROM projects WHERE id=? AND company_id=?",
+                            (project_id, company_id)).fetchone():
+            return jsonify({"success": False, "error": "项目不存在"}), 404
+        # 该项目下的合同回到「未挂项目」，合同本身不删
+        conn.execute("UPDATE contracts SET project_id=NULL WHERE project_id=? AND company_id=?",
+                     (project_id, company_id))
+        conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"success": True})
+
+
+@app.route("/api/contracts", methods=["GET", "POST"])
+def api_contracts():
+    from . import contract_lifecycle as lifecycle
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        if request.method == "POST":
+            payload = request.get_json(silent=True) or {}
+            company_id = company_id_from()
+            conn.execute('BEGIN IMMEDIATE')
+            name = (payload.get("name") or "").strip()
+            if not name:
+                return jsonify({"success": False, "error": "请填写合同名称"}), 400
+            direction = payload.get("direction", "sell")
+            if direction not in CONTRACT_DIRECTIONS:
+                return jsonify({"success": False, "error": "方向只支持 sell（销售）/ buy（采购）"}), 400
+            status = payload.get("status") or "active"
+            if status not in CONTRACT_STATUSES:
+                return jsonify({"success": False, "error": "状态不合法"}), 400
+            try:
+                total_amount = round(float(payload.get("total_amount") or 0), 2)
+            except (TypeError, ValueError):
+                return jsonify({"success": False, "error": "合同金额不是数字"}), 400
+            if not __import__('math').isfinite(total_amount) or total_amount < 0:
+                return jsonify({"success": False, "error": "合同金额不能为负"}), 400
+            project_id = payload.get("project_id")
+            project_id = int(project_id) if project_id else None
+            if project_id is not None and not conn.execute(
+                    "SELECT 1 FROM projects WHERE id=? AND company_id=?",
+                    (project_id, company_id)).fetchone():
+                return jsonify({"success": False, "error": "项目不存在，请重新选择"}), 400
+            contract_no = (payload.get("contract_no") or "").strip()
+            counterparty = (payload.get("counterparty") or "").strip()
+            sign_date = (payload.get("sign_date") or "").strip()
+            period_start = (payload.get("period_start") or "").strip()
+            period_end = (payload.get("period_end") or "").strip()
+            notes = (payload.get("notes") or "").strip()
+            now_text = datetime.now().isoformat(timespec="seconds")
+            previous = lifecycle.get_contract(conn, company_id, payload['id']) if payload.get('id') else {}
+            category = payload.get('category_key', previous.get('category_key', '')) or ''
+            if category and category not in lifecycle.categories(conn, company_id):
+                raise ValueError('合同类别不存在')
+            terms = payload.get('terms', json.loads(previous.get('terms_json') or '{}'))
+            if not isinstance(terms, dict) or len(terms) > 100:
+                raise ValueError('专属条款格式不正确')
+            rate = payload.get('tax_rate', previous.get('tax_rate'))
+            rate = business_data.clean_number(rate, '税率') if rate not in ('', None) else None
+            excluded = business_data.clean_number(payload.get('non_invoice_amount', previous.get('non_invoice_amount')) or 0)
+            if excluded < 0 or excluded > total_amount or rate is not None and not 0 <= rate <= 100:
+                raise ValueError('请检查税率和不计开票基数金额')
+            if payload.get('document_id') and not payload.get('id'):
+                if conn.execute('SELECT 1 FROM contracts WHERE company_id=? AND document_id=?', (company_id, payload['document_id'])).fetchone():
+                    return jsonify(success=False, error='该原件已添加为合同，请到合同台账编辑'), 400
+            if payload.get("id"):
+                cid = int(payload["id"])
+                if lifecycle.has_effective_event(conn, company_id, cid) and total_amount != previous['total_amount']:
+                    raise ValueError('已有生效变更或结算，请登记新的变更或结算调整金额')
+                if not conn.execute("SELECT 1 FROM contracts WHERE id=? AND company_id=?",
+                                    (cid, company_id)).fetchone():
+                    return jsonify({"success": False, "error": "合同不存在"}), 404
+                linked = conn.execute('SELECT relation,SUM(amount) FROM business_links WHERE company_id=? AND left_id=? AND relation IN ("contract_invoice","contract_bank") GROUP BY relation', (company_id, cid)).fetchall()
+                if any(row[1] > total_amount + .001 for row in linked):
+                    return jsonify(success=False, error='合同金额小于已匹配金额，请先调整履约匹配'), 400
+                if linked:
+                    previous = conn.execute('SELECT direction FROM contracts WHERE id=?', (cid,)).fetchone()
+                    if previous[0] != direction:
+                        return jsonify(success=False, error='已匹配合同更改收付方向前，请先解除关联'), 400
+                conn.execute(
+                    "UPDATE contracts SET contract_no=?, name=?, direction=?, counterparty=?,"
+                    " total_amount=?, sign_date=?, period_start=?, period_end=?, status=?,"
+                    " project_id=?, notes=?, updated_at=? WHERE id=?",
+                    (contract_no, name, direction, counterparty, total_amount, sign_date,
+                     period_start, period_end, status, project_id, notes, now_text, cid))
+                target_id = cid
+            else:
+                cur = conn.execute(
+                    "INSERT INTO contracts (company_id, contract_no, name, direction, counterparty,"
+                    " total_amount, sign_date, period_start, period_end, status, project_id, notes,"
+                    " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (company_id, contract_no, name, direction, counterparty, total_amount,
+                     sign_date, period_start, period_end, status, project_id, notes,
+                     now_text, now_text))
+                target_id = int(cur.lastrowid)
+            if payload.get('document_id'):
+                document_id = int(payload['document_id'])
+                doc = conn.execute('SELECT * FROM documents WHERE id=? AND company_id=? AND kind="contract"', (document_id, company_id)).fetchone()
+                if not doc:
+                    return jsonify(success=False, error='合同原件不存在'), 400
+                conn.execute('UPDATE contracts SET document_id=? WHERE id=?', (document_id, target_id))
+                if not payload.get('id'):
+                    batch = importer._new_batch(conn, company_id, 'contract', doc['file_name'])
+                    importer._finish_batch(conn, batch, raw_rows=1, inserted=1, duplicated=0, updated=0, suspicious=0, warnings=[])
+                    conn.execute('UPDATE contracts SET batch_id=? WHERE id=? AND company_id=?', (batch, target_id, company_id))
+                    conn.execute('UPDATE documents SET import_batch_id=? WHERE id=? AND company_id=?', (batch, document_id, company_id))
+                elif payload.get('replacement_batch_id'):
+                    batch = int(payload['replacement_batch_id'])
+                    if previous.get('batch_id') != batch:
+                        raise ValueError('所选合同与导入批次不一致')
+                    importer.replace_batch(conn, company_id, 'contract', batch, doc['file_name'])
+                    importer._finish_batch(conn, batch, raw_rows=1, inserted=0, duplicated=0, updated=1, suspicious=0, warnings=[])
+                    conn.execute('UPDATE documents SET import_batch_id=? WHERE id=? AND company_id=?', (batch, document_id, company_id))
+            conn.execute('''UPDATE contracts SET category_key=?,terms_json=?,product=?,counterparty_tax=?,tax_rate=?,
+                non_invoice_amount=?,base_amount=? WHERE company_id=? AND id=?''',
+                (category, json.dumps(terms, ensure_ascii=False), str(payload.get('product', previous.get('product','')) or '').strip(),
+                 str(payload.get('counterparty_tax', previous.get('counterparty_tax','')) or '').strip(), rate, excluded,
+                 previous.get('base_amount') if lifecycle.has_effective_event(conn, company_id, target_id) else total_amount,
+                 company_id, target_id))
+            lifecycle.attach(conn, company_id, target_id, payload.get('attachment_ids', []))
+            if 'payment_plan' in payload:
+                contract = lifecycle.get_contract(conn, company_id, target_id)
+                lifecycle.replace_payment_plan(conn, company_id, contract, payload['payment_plan'])
+            conn.commit()
+            row = conn.execute("SELECT * FROM contracts WHERE id=?", (target_id,)).fetchone()
+            return jsonify({"success": True, "contract": dict(row)})
+        # 台账列表：方向/状态/项目/关键词筛选；合同量级小，一次最多 500 条
+        # export=1：导出当前筛选下全部合同（与银行流水、发票台账导出口径一致），并带上原件路径
+        export = request.args.get("export") in {"1", "true"}
+        company_id = company_id_from()
+        where = ["company_id=?"]
+        params: list[Any] = [company_id]
+        if request.args.get('category_key'):
+            where.append('category_key=?')
+            params.append(request.args['category_key'])
+        direction = request.args.get("direction") or ""
+        if direction in CONTRACT_DIRECTIONS:
+            where.append("direction=?")
+            params.append(direction)
+        status = request.args.get("status") or ""
+        if status in CONTRACT_STATUSES:
+            where.append("status=?")
+            params.append(status)
+        project_q = (request.args.get("project_id") or "").strip()
+        if project_q == "none":
+            where.append("project_id IS NULL")
+        elif project_q:
+            try:
+                where.append("project_id=?")
+                params.append(int(project_q))
+            except ValueError:
+                pass
+        keyword = (request.args.get("keyword") or "").strip()
+        if keyword:
+            where.append("(name LIKE ? OR contract_no LIKE ? OR counterparty LIKE ?)")
+            like = f"%{keyword}%"
+            params.extend([like, like, like])
+        where_sql = " AND ".join(where)
+        limit_sql = "" if export else " LIMIT ?"
+        query_params: list[Any] = [*params] if export else [*params, CONTRACTS_LIST_LIMIT]
+        rows = conn.execute(
+            "SELECT contracts.*,"
+            " (SELECT d.file_name FROM documents d WHERE d.id=contracts.document_id AND d.company_id=contracts.company_id) AS document_file_name,"
+            " (SELECT d.stored_name FROM documents d WHERE d.id=contracts.document_id AND d.company_id=contracts.company_id) AS document_stored_name"
+            f" FROM contracts WHERE {where_sql} ORDER BY sign_date DESC, id DESC{limit_sql}",
+            query_params,
+        ).fetchall()
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM contracts WHERE {where_sql}", params).fetchone()[0]
+        labels = lifecycle.categories(conn, company_id)
+        contracts = []
+        for r in rows:
+            item = dict(r)
+            item["category_name"] = labels.get(r["category_key"], {}).get("name", "")
+            stored_name = item.pop("document_stored_name", None)
+            if export:
+                # 原件就保存在本机 data/documents 下，导出只指示位置，不复制文件
+                try:
+                    item["document_path"] = str(document_storage.resolve(get_app_home(), stored_name)) if stored_name else ""
+                except ValueError:
+                    item["document_path"] = ""
+            else:
+                item.pop("document_file_name", None)
+            contracts.append(item)
+        return jsonify({"success": True, "contracts": contracts, "total": total})
+    except ValueError as exc:
+        return jsonify(success=False, error=str(exc)), 400
+    finally:
+        conn.close()
+
+
+@app.route("/api/contracts/<int:contract_id>", methods=["DELETE"])
+def api_contract_delete(contract_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        company_id = company_id_from()
+        conn.execute('BEGIN IMMEDIATE')
+        if not conn.execute("SELECT 1 FROM contracts WHERE id=? AND company_id=?",
+                            (contract_id, company_id)).fetchone():
+            return jsonify({"success": False, "error": "合同不存在"}), 404
+        conn.execute("DELETE FROM contracts WHERE id=? AND company_id=?", (contract_id, company_id))
+        for table in ('contract_events', 'contract_attachments'):
+            conn.execute(f'DELETE FROM {table} WHERE company_id=? AND contract_id=?', (company_id, contract_id))
+        conn.execute('DELETE FROM performance_nodes WHERE company_id=? AND contract_id=?', (company_id, contract_id))
+        conn.execute('DELETE FROM business_links WHERE company_id=? AND relation IN ("contract_invoice","contract_bank") AND left_id=?', (company_id, contract_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"success": True})
+
+
+@app.route("/api/contracts/<int:contract_id>/status", methods=["POST"])
+def api_contract_status(contract_id: int):
+    payload = request.get_json(silent=True) or {}
+    status = payload.get("status") or ""
+    if status not in CONTRACT_STATUSES:
+        return jsonify({"success": False, "error": "状态不合法（active/done/terminated/expired）"}), 400
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        company_id = company_id_from()
+        if not conn.execute("SELECT 1 FROM contracts WHERE id=? AND company_id=?",
+                            (contract_id, company_id)).fetchone():
+            return jsonify({"success": False, "error": "合同不存在"}), 404
+        conn.execute("UPDATE contracts SET status=?, updated_at=? WHERE id=?",
+                     (status, datetime.now().isoformat(timespec="seconds"), contract_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"success": True})
+
+
+@app.route("/api/project-stats")
+def api_project_stats():
+    company_id = company_id_from()
+    project = (request.args.get("project") or "").strip()
+    try:
+        data = engine.build_project_stats(DB_PATH, company_id, project_name=project or None)
+        data["company_id"] = company_id
+        return jsonify({"success": True, "stats": data})
+    except Exception as exc:
+        logger.exception("项目盈亏统计失败")
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/ledger/invoice/update-project", methods=["POST"])
+def api_invoice_update_project():
+    """v1.1.2 手工挂项目：设置/清空单张发票的项目归属（项目名对不上时的兜底）。"""
+    payload = request.get_json(silent=True) or {}
+    company_id = company_id_from()
+    row_id = payload.get("id")
+    if not row_id:
+        return jsonify({"success": False, "error": "缺少发票行 id"}), 400
+    project_id = payload.get("project_id")
+    project_id = int(project_id) if project_id else None
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        if project_id is not None and not conn.execute(
+                "SELECT 1 FROM projects WHERE id=? AND company_id=?",
+                (project_id, company_id)).fetchone():
+            return jsonify({"success": False, "error": "项目不存在，请重新选择"}), 400
+        cur = conn.execute(
+            "UPDATE invoice_rows SET project_id=? WHERE id=? AND company_id=?",
+            (project_id, int(row_id), company_id))
+        if cur.rowcount == 0:
+            return jsonify({"success": False, "error": "发票行不存在"}), 404
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"success": True})
+
+
+@app.route("/api/ledger/bank/update-project", methods=["POST"])
+def api_bank_update_project():
+    """v1.1.2 手工挂项目：设置/清空单笔流水的项目归属（手工归属优先于发票自动匹配）。"""
+    payload = request.get_json(silent=True) or {}
+    company_id = company_id_from()
+    row_id = payload.get("id")
+    if not row_id:
+        return jsonify({"success": False, "error": "缺少流水行 id"}), 400
+    project_id = payload.get("project_id")
+    project_id = int(project_id) if project_id else None
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        if project_id is not None and not conn.execute(
+                "SELECT 1 FROM projects WHERE id=? AND company_id=?",
+                (project_id, company_id)).fetchone():
+            return jsonify({"success": False, "error": "项目不存在，请重新选择"}), 400
+        cur = conn.execute(
+            "UPDATE bank_txns SET project_id=? WHERE id=? AND company_id=?",
+            (project_id, int(row_id), company_id))
+        if cur.rowcount == 0:
+            return jsonify({"success": False, "error": "流水行不存在"}), 404
         conn.commit()
     finally:
         conn.close()
@@ -415,14 +871,20 @@ def api_import_bank():
     ok, msg = require_company_ready(company_id)  # v1.0.3：先建公司（全称+税号）再导入
     if not ok:
         return jsonify({"success": False, "error": msg}), 400
-    save_path = get_app_home() / "data" / f"bank_{int(time.time())}_{file.filename}"
+    save_path = _saved_upload_path("bank", file.filename)
     file.save(str(save_path))
     try:
-        summary = importer.import_bank_file(Path(DB_PATH), save_path, company_id)
+        project = _import_project(company_id)
+        summary = importer.import_bank_file(Path(DB_PATH), save_path, company_id, request.form.get('account_no', ''),
+                                            project[0] if project else None)
+        from .business_api import relink_receipts
+        relink_receipts(DB_PATH, company_id)
     except Exception as exc:
         logger.exception("银行流水导入失败")
         return jsonify({"success": False, "error": str(exc)}), 400
     summary["source"] = file.filename
+    _restore_batch_filename(summary, company_id, file.filename, save_path,
+                            {'account_no': request.form.get('account_no', ''), 'project_id': project[0] if project else None})
     summary["company_id"] = company_id
     return jsonify({"success": True, "summary": summary})
 
@@ -433,23 +895,126 @@ def api_import_invoice():
     if file is None or not file.filename:
         return jsonify({"success": False, "error": "缺少文件"}), 400
     kind = (request.form.get("kind") or "").strip().lower()
-    if kind not in {"issue", "receive", ""}:
+    if kind not in {"issue", "receive", "certified", ""}:
         return jsonify({"success": False, "error": f"未知发票方向：{kind}"}), 400
     company_id = company_id_from()
     ok, msg = require_company_ready(company_id)  # v1.0.3：先建公司（全称+税号）再导入
     if not ok:
         return jsonify({"success": False, "error": msg}), 400
-    save_path = get_app_home() / "data" / f"invoice_{int(time.time())}_{file.filename}"
+    save_path = _saved_upload_path("invoice", file.filename)
     file.save(str(save_path))
     try:
-        summary = importer.import_invoice_file(Path(DB_PATH), save_path, default_kind=kind or None,
-                                               company_id=company_id)
+        if kind == 'certified':
+            from .invoice_usage import import_certified
+            summary = import_certified(DB_PATH, save_path, company_id, file.filename)
+        else:
+            project = _import_project(company_id)
+            summary = importer.import_invoice_file(Path(DB_PATH), save_path, default_kind=kind or None,
+                                                   company_id=company_id, default_project=project[1] if project else '')
     except Exception as exc:
         logger.exception("发票明细导入失败")
         return jsonify({"success": False, "error": str(exc)}), 400
     summary["source"] = file.filename
+    options = None if kind == 'certified' else {'kind':kind, 'project_id':project[0] if project else None}
+    _restore_batch_filename(summary, company_id, file.filename, save_path, options)
     summary["company_id"] = company_id
     return jsonify({"success": True, "summary": summary})
+
+
+def _import_project(company_id):
+    project_id = request.form.get('project_id')
+    if project_id:
+        with sqlite3.connect(DB_PATH) as conn:
+            project = conn.execute('SELECT id,name FROM projects WHERE company_id=? AND id=?', (company_id, project_id)).fetchone()
+        if not project:
+            raise ValueError('所选项目不存在')
+        return project
+    return None
+
+
+def _restore_batch_filename(summary, company_id, filename, path, options=None):
+    if summary.get('batch_id'):
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute('''UPDATE import_batches SET file_name=?,stored_name=?,import_options=COALESCE(?,import_options)
+                WHERE id=? AND company_id=?''', (filename, path.name, json.dumps(options) if options is not None else None,
+                                                  summary['batch_id'], company_id))
+
+
+def _saved_upload_path(kind: str, filename: str) -> Path:
+    """原始上传文件落盘路径。v1.1.2 修正：secure_filename 会把中文文件名剥成只剩
+    'xlsx'（连点号都没了），保存出来的文件没有扩展名、解析器拒收——先留原扩展名，
+    主体再做安全化，全空时回退 kind 占位。"""
+    suffix = Path(filename or "").suffix.lower()
+    stem = secure_filename(Path(filename or "").stem) or kind
+    return get_app_home() / "data" / f"{kind}_{__import__('uuid').uuid4().hex}_{stem}{suffix or ('.xlsx' if kind == 'contract' else '')}"
+
+
+@app.route("/api/import/contract", methods=["POST"])
+def api_import_contract():
+    """v1.1.2 合同清单 Excel 导入（镜像发票导入；项目名自动归并/自动建项目）。"""
+    file = request.files.get("file")
+    if file is None or not file.filename:
+        return jsonify({"success": False, "error": "缺少文件"}), 400
+    company_id = company_id_from()
+    ok, msg = require_company_ready(company_id)
+    if not ok:
+        return jsonify({"success": False, "error": msg}), 400
+    save_path = _saved_upload_path("contract", file.filename)
+    file.save(str(save_path))
+    try:
+        summary = importer.import_contracts_file(Path(DB_PATH), save_path, company_id=company_id)
+    except Exception as exc:
+        logger.exception("合同清单导入失败")
+        return jsonify({"success": False, "error": str(exc)}), 400
+    summary["source"] = file.filename
+    _restore_batch_filename(summary, company_id, file.filename, save_path)
+    summary["company_id"] = company_id
+    return jsonify({"success": True, "summary": summary})
+
+
+@app.route("/api/import/contract-template")
+def api_contract_template():
+    """v1.1.2 下载合同导入模板（表头 + 2 行示例 + 填表说明页）。"""
+    from io import BytesIO
+
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "合同清单"
+    headers = ["合同名称", "合同编号", "方向(销售/采购)", "对方单位", "合同金额",
+               "签订日期", "履行开始", "履行结束", "状态", "项目名称", "备注"]
+    ws.append(headers)
+    ws.append(["某某大厦幕墙工程合同", "HT-2026-001", "销售", "某某建设集团有限公司",
+               1200000, "2026-01-15", "2026-02-01", "2026-12-31", "履行中", "某某大厦项目", "含税总价"])
+    ws.append(["某某大厦幕墙工程分包合同", "HT-2026-002", "采购", "某某幕墙材料有限公司",
+               450000, "2026-01-20", "2026-02-01", "2026-12-31", "履行中", "某某大厦项目", ""])
+    ws.append(["零星采购协议", "", "采购", "某某五金商行", 8600, "2026-03-05", "", "", "", "", "无编号示例"])
+    ws.column_dimensions["A"].width = 28
+    ws.column_dimensions["D"].width = 24
+    ws.column_dimensions["E"].width = 12
+    tips = wb.create_sheet("填表说明")
+    tips_rows = [
+        ["列", "说明"],
+        ["合同名称 / 合同金额", "必填；金额为含税总价（数字，不要带单位）"],
+        ["合同编号", "选填；有编号时以编号判重（同编号再次导入=更新）"],
+        ["方向", "销售=我方收款 / 采购=我方付款；留空默认销售"],
+        ["状态", "履行中 / 已完成 / 已到期 / 已终止；留空默认履行中"],
+        ["项目名称", "会自动归到同名项目；项目不存在时自动创建"],
+        ["日期列", "支持 2026-01-15、2026/1/15、2026年1月15日 等写法"],
+        ["判重规则", "无编号时按 名称+对方+金额+签订日期 判重，重复导入自动更新"],
+    ]
+    for row in tips_rows:
+        tips.append(row)
+    tips.column_dimensions["A"].width = 22
+    tips.column_dimensions["B"].width = 60
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    resp = make_response(buf.getvalue())
+    resp.headers["Content-Type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    resp.headers["Content-Disposition"] = "attachment; filename=contract_template.xlsx"
+    return resp
 
 
 @app.route("/api/import/status")
@@ -481,6 +1046,11 @@ def api_import_status():
         suspicious = conn.execute(
             "SELECT COUNT(*) FROM bank_txns WHERE company_id=? AND dup_flag='疑似重复'",
             (company_id,)).fetchone()[0]
+        contract_total = conn.execute(
+            "SELECT COUNT(*) FROM contracts WHERE company_id=?", (company_id,)).fetchone()[0]
+        contract_last = conn.execute(
+            "SELECT MAX(imported_at) FROM import_batches WHERE company_id=? AND kind='contract'",
+            (company_id,)).fetchone()
     finally:
         conn.close()
     return jsonify({
@@ -498,6 +1068,10 @@ def api_import_status():
             "last_imported_at": inv_last[0] or "",
             "last_inv_date": inv_last[1] or "",
         },
+        "contract": {
+            "count": contract_total,
+            "last_imported_at": contract_last[0] or "",
+        },
     })
 
 
@@ -507,24 +1081,95 @@ def api_import_batches():
     company_id = company_id_from()
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    from .batch_maintenance import describe
     try:
         rows = conn.execute(
             "SELECT id, file_name, kind, raw_rows, inserted, duplicated, updated, suspicious,"
-            " warnings_json, imported_at FROM import_batches WHERE company_id=?"
+            " warnings_json, imported_at,import_options FROM import_batches WHERE company_id=?"
             " ORDER BY id DESC LIMIT 50",
             (company_id,),
         ).fetchall()
+        result = []
+        for r in rows:
+            item = dict(r)
+            item['maintenance'] = describe(conn, company_id, item)
+            item.pop('import_options', None)
+            try:
+                item["warnings"] = json.loads(item.pop("warnings_json") or "[]")
+            except ValueError:
+                item["warnings"] = []
+            result.append(item)
     finally:
         conn.close()
-    result = []
-    for r in rows:
-        item = dict(r)
-        try:
-            item["warnings"] = json.loads(item.pop("warnings_json") or "[]")
-        except ValueError:
-            item["warnings"] = []
-        result.append(item)
     return jsonify({"success": True, "batches": result})
+
+
+@app.route('/api/import/batches/<int:batch_id>', methods=['POST', 'DELETE'])
+def api_maintain_import_batch(batch_id):
+    from . import batch_maintenance, invoice_usage
+
+    company_id = company_id_from()
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        if request.method == 'DELETE':
+            conn.execute('BEGIN IMMEDIATE')
+        batch = batch_maintenance.get_batch(conn, company_id, batch_id)
+        mode = batch_maintenance.describe(conn, company_id, batch)
+        if request.method == 'DELETE':
+            batch_maintenance.delete_batch(conn, company_id, batch)
+            conn.commit()
+            return jsonify(success=True)
+        if mode not in {'bank', 'invoice', 'certified', 'contract'}:
+            raise ValueError('请使用此批次对应的单据更新入口')
+        file = request.files.get('file')
+        suffix = Path(file.filename or '').suffix.lower() if file else ''
+        if suffix not in {'.xlsx', '.xls', '.xlsm'} and not (mode == 'bank' and suffix == '.csv'):
+            raise ValueError('请选择与该批次同类型的表格文件')
+        options = json.loads(batch['import_options'] or '{}')
+        table = batch_maintenance.LEDGERS.get(mode)
+        if table and not options.get('project_id'):
+            original = conn.execute(f'SELECT DISTINCT project_id FROM {table} WHERE company_id=? AND batch_id=?',
+                                    (company_id, batch_id)).fetchall()
+            if len(original) == 1:
+                options['project_id'] = original[0][0]
+        project = conn.execute('SELECT id,name FROM projects WHERE company_id=? AND id=?',
+                               (company_id, options.get('project_id'))).fetchone()
+        if mode == 'bank' and not options.get('account_no'):
+            accounts = conn.execute('SELECT DISTINCT account_no FROM bank_txns WHERE company_id=? AND batch_id=?',
+                                    (company_id, batch_id)).fetchall()
+            if len(accounts) == 1:
+                options['account_no'] = accounts[0][0]
+        if mode == 'invoice' and not options.get('kind'):
+            kinds = conn.execute('SELECT DISTINCT kind FROM invoice_rows WHERE company_id=? AND batch_id=?',
+                                 (company_id, batch_id)).fetchall()
+            if len(kinds) == 1:
+                options['kind'] = kinds[0][0]
+        save_path = _saved_upload_path(mode, file.filename)
+        file.save(str(save_path))
+        try:
+            if mode == 'bank':
+                result = importer.import_bank_file(Path(DB_PATH), save_path, company_id, options.get('account_no', ''),
+                                                   project[0] if project else None, batch_id)
+            elif mode == 'invoice':
+                result = importer.import_invoice_file(Path(DB_PATH), save_path, options.get('kind'), company_id,
+                                                      project[1] if project else '', batch_id)
+            elif mode == 'contract':
+                result = importer.import_contracts_file(Path(DB_PATH), save_path, company_id, batch_id)
+            else:
+                result = invoice_usage.import_certified(DB_PATH, save_path, company_id, file.filename, batch_id)
+        except Exception:
+            save_path.unlink(missing_ok=True)
+            raise
+        _restore_batch_filename(result, company_id, file.filename, save_path, None if mode == 'certified' else options)
+        if mode == 'bank':
+            from .business_api import relink_receipts
+            relink_receipts(DB_PATH, company_id)
+        return jsonify(success=True, summary=result)
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile) as exc:
+        return jsonify(success=False, error=str(exc)), 400
+    finally:
+        conn.close()
 
 
 @app.route("/api/import/clear", methods=["POST"])
@@ -539,6 +1184,21 @@ def api_import_clear():
             conn.execute("DELETE FROM bank_txns WHERE company_id=?", (company_id,))
         if kind in {"invoice", "all"}:
             conn.execute("DELETE FROM invoice_rows WHERE company_id=?", (company_id,))
+        if kind in {"contract", "all"}:
+            conn.execute("DELETE FROM contracts WHERE company_id=?", (company_id,))
+        if kind in {"invoice", "all"}:
+            for table in ('invoice_items', 'invoice_aux', 'invoice_usage_records', 'invoice_usage_periods'):
+                conn.execute(f'DELETE FROM {table} WHERE company_id=?', (company_id,))
+            conn.execute('UPDATE documents SET invoice_id=NULL WHERE company_id=?', (company_id,))
+            conn.execute('DELETE FROM business_links WHERE company_id=? AND relation IN ("contract_invoice","invoice_bank")', (company_id,))
+        if kind in {"bank", "all"}:
+            conn.execute('UPDATE documents SET bank_id=NULL WHERE company_id=?', (company_id,))
+            conn.execute('DELETE FROM business_links WHERE company_id=? AND relation IN ("contract_bank","invoice_bank")', (company_id,))
+        if kind in {"contract", "all"}:
+            conn.execute('DELETE FROM performance_nodes WHERE company_id=?', (company_id,))
+            for table in ('contract_events', 'contract_attachments'):
+                conn.execute(f'DELETE FROM {table} WHERE company_id=?', (company_id,))
+            conn.execute('DELETE FROM business_links WHERE company_id=? AND relation IN ("contract_bank","contract_invoice")', (company_id,))
         if kind == "all":
             conn.execute("DELETE FROM import_batches WHERE company_id=?", (company_id,))
         conn.commit()
@@ -559,7 +1219,7 @@ def api_bank_accounts():
     导入时只能用工作表名占位。这里让用户把名字改成真实账户名。
     """
     company_id = company_id_from()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=20)
     try:
         if request.method == "POST":
             payload = request.get_json(silent=True) or {}
@@ -569,18 +1229,40 @@ def api_bank_accounts():
                 return jsonify({"success": False, "error": "缺少账户标识"}), 400
             if not account_name:
                 return jsonify({"success": False, "error": "账户名不能为空"}), 400
-            cur = conn.execute(
-                "UPDATE bank_txns SET account_name=? WHERE company_id=? AND account_no=?",
-                (account_name, company_id, account_no),
-            )
+            old_no = str(payload.get('old_account_no', account_no)).strip()
+            conn.execute('BEGIN IMMEDIATE')
+            if old_no != account_no:
+                if not old_no or not conn.execute('''SELECT account_no FROM bank_accounts WHERE company_id=? AND account_no=?
+                    UNION SELECT account_no FROM bank_txns WHERE company_id=? AND account_no=?''',
+                    (company_id, old_no, company_id, old_no)).fetchone():
+                    return jsonify(success=False, error='原账户不存在'), 404
+                present = conn.execute('''SELECT account_no FROM bank_accounts WHERE company_id=? AND account_no=?
+                    UNION SELECT account_no FROM bank_txns WHERE company_id=? AND account_no=?''',
+                    (company_id, account_no, company_id, account_no)).fetchone()
+                if present:
+                    return jsonify(success=False, error='账号已存在'), 409
+                conn.execute('''UPDATE bank_txns SET account_no=?, unique_key=CASE
+                    WHEN unique_key LIKE 'ref:%' THEN 'ref:' || ? || ':' || substr(unique_key,?)
+                    WHEN unique_key LIKE 'mix:%' THEN 'mix:' || ? || ':' || substr(unique_key,?)
+                    ELSE unique_key END WHERE company_id=? AND account_no=?''',
+                    (account_no, account_no, len(old_no) + 6, account_no, len(old_no) + 6, company_id, old_no))
+                conn.execute('DELETE FROM bank_accounts WHERE company_id=? AND account_no=?', (company_id, old_no))
+            conn.execute('''INSERT INTO bank_accounts(company_id,account_no,account_name) VALUES(?,?,?)
+                ON CONFLICT(company_id,account_no) DO UPDATE SET account_name=excluded.account_name''',
+                (company_id, account_no, account_name))
+            conn.execute('UPDATE bank_txns SET account_name=? WHERE company_id=? AND account_no=?',
+                         (account_name, company_id, account_no))
             conn.commit()
-            if cur.rowcount == 0:
-                return jsonify({"success": False, "error": "该账户下没有流水"}), 404
         rows = conn.execute(
-            "SELECT account_no, MAX(account_name) AS account_name, COUNT(*) AS cnt, "
-            "MIN(txn_date) AS first_date, MAX(txn_date) AS last_date "
-            "FROM bank_txns WHERE company_id=? GROUP BY account_no ORDER BY MIN(txn_date)",
-            (company_id,),
+            """WITH imported AS (
+                SELECT account_no, MAX(account_name) AS name, MAX(bank_name) AS bank_name, COUNT(*) AS cnt,
+                MIN(txn_date) AS first_date, MAX(txn_date) AS last_date FROM bank_txns WHERE company_id=? GROUP BY account_no
+            ), all_accounts AS (
+                SELECT account_no FROM imported UNION SELECT account_no FROM bank_accounts WHERE company_id=?
+            ) SELECT a.account_no, COALESCE(b.account_name,NULLIF(i.name,''),i.bank_name), i.cnt, i.first_date, i.last_date
+              FROM all_accounts a LEFT JOIN imported i USING(account_no)
+              LEFT JOIN bank_accounts b ON b.account_no=a.account_no AND b.company_id=? ORDER BY a.account_no""",
+            (company_id, company_id, company_id),
         ).fetchall()
         accounts = [{
             "account_no": r[0] or "",
@@ -597,12 +1279,21 @@ def api_bank_accounts():
         conn.close()
 
 
+def _page_int(raw: Any, default: int) -> int:
+    """分页参数容错：?page=abc 之类的脏值回退默认值，而不是 500。"""
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(1, value)
+
+
 @app.route("/api/ledger/bank")
 def api_ledger_bank():
     """银行流水日记账：分页 + 筛选（账户/方向/日期/关键词/疑似重复）。"""
     args = request.args
-    page = max(1, int(args.get("page", 1) or 1))
-    page_size = min(200, max(10, int(args.get("page_size", 50) or 50)))
+    page = _page_int(args.get("page"), 1)
+    page_size = min(200, max(10, _page_int(args.get("page_size"), 50)))
     export = args.get("export") in {"1", "true"}
     company_id = company_id_from()
     where, params = ["company_id=?"], [company_id]
@@ -613,6 +1304,14 @@ def api_ledger_bank():
 
     if args.get("account"):
         add("account_no=?", args.get("account"))
+    project_id = args.get('project_id', '').strip()
+    if project_id == 'none':
+        add('project_id IS NULL')
+    elif project_id:
+        add('project_id IN (SELECT id FROM projects WHERE company_id=? AND id=?)', company_id, project_id)
+    if args.get('category_key'):
+        category = args['category_key']
+        add('effective_fund_category(category_key, summary)=?', '' if category == 'none' else category)
     if args.get("direction") in {"in", "out"}:
         add("direction=?", args.get("direction"))
     if args.get("date_from"):
@@ -622,25 +1321,59 @@ def api_ledger_bank():
     if args.get("keyword"):
         kw = f"%{args.get('keyword').strip()}%"
         add("(counterparty LIKE ? OR summary LIKE ? OR txn_ref LIKE ?)", kw, kw, kw)
+    for field in ('counterparty', 'summary', 'txn_ref'):
+        if args.get(field):
+            add(f'{field} LIKE ?', '%' + args[field].strip() + '%')
     if args.get("dup_only") in {"1", "true"}:
         add("dup_flag='疑似重复'")
+    if args.get('receipt') == 'attached':
+        add('id IN (SELECT bank_id FROM documents WHERE kind="receipt" AND company_id=?)', company_id)
+    if args.get('receipt') == 'missing':
+        add('id NOT IN (SELECT bank_id FROM documents WHERE kind="receipt" AND company_id=? AND bank_id IS NOT NULL)', company_id)
+    for key, op in [('amount_min', '>='), ('amount_max', '<=')]:
+        if args.get(key):
+            add(f'amount{op}?', float(args[key]))
     where_sql = " AND ".join(where)
 
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    from . import funds
+    conn.create_function('effective_fund_category', 2, funds.effective_category, deterministic=True)
     try:
         total = conn.execute(f"SELECT COUNT(*) FROM bank_txns WHERE {where_sql}", params).fetchone()[0]
         limit_clause = "" if export else " LIMIT ? OFFSET ?"
         extra = [] if export else [page_size, (page - 1) * page_size]
         rows = conn.execute(
             f"""
-            SELECT id, account_no, account_name, txn_date, txn_time, direction, amount,
-                   balance_after, counterparty, summary, txn_ref, dup_flag, imported_at
+            SELECT id, account_no, account_name, bank_name, txn_date, txn_time, direction, amount,
+                   balance_after, counterparty, summary, txn_ref, dup_flag, project_id, imported_at,
+                   category_key, invoice_override
             FROM bank_txns WHERE {where_sql}
             ORDER BY txn_date DESC, txn_time DESC, id DESC{limit_clause}
             """,
             [*params, *extra],
         ).fetchall()
+        document_rows = [dict(d) for d in conn.execute('SELECT id,bank_id,file_name FROM documents WHERE company_id=? AND kind="receipt" AND bank_id IS NOT NULL', (company_id,))]
+        categories = funds.categories(conn, company_id)
+        projects = [dict(p) for p in conn.execute('SELECT id,name FROM projects WHERE company_id=? ORDER BY name', (company_id,))]
+        links = {}
+        bank_lookup = {r['id']: r['direction'] for r in rows}
+        for link in conn.execute('''SELECT l.id,l.right_id,l.left_id,l.amount,i.inv_no,i.kind,i.amount AS invoice_amount
+            FROM business_links l
+            JOIN invoice_rows i ON i.id=l.left_id AND i.company_id=l.company_id
+            WHERE l.company_id=? AND l.relation='invoice_bank' ''', (company_id,)):
+            item = dict(link)
+            invoice_kind, invoice_amount = item.pop('kind'), item.pop('invoice_amount')
+            invoice_side = (invoice_kind == 'issue') != (invoice_amount < 0)
+            bank_side = bank_lookup.get(item['right_id']) == 'in'
+            item['signed_amount'] = item['amount'] if invoice_side == bank_side else -item['amount']
+            links.setdefault(item['right_id'], []).append(item)
+        rows = [dict(r) for r in rows]
+        for r in rows:
+            r['receipts'] = [d for d in document_rows if d['bank_id'] == r['id']]
+            r['category_name'] = categories.get(funds.category_key(r), {}).get('name', '')
+            r['needs_invoice'] = funds.needs_invoice(r, categories)
+            r['invoice_links'] = links.get(r['id'], [])
         accounts = conn.execute(
             "SELECT DISTINCT account_no FROM bank_txns WHERE company_id=? ORDER BY account_no",
             (company_id,),
@@ -658,6 +1391,8 @@ def api_ledger_bank():
         "success": True, "total": total, "page": page, "page_size": page_size,
         "rows": [dict(r) for r in rows],
         "accounts": [a["account_no"] for a in accounts],
+        "categories": list(categories.values()),
+        "projects": projects,
         "summary": {s["direction"]: {"count": s["n"], "amount": s["total_amount"]} for s in sums},
     })
 
@@ -666,69 +1401,12 @@ def api_ledger_bank():
 def api_ledger_invoice():
     """发票台账（复刻发票助手台账口径）：分页 + 筛选 + export=1 全量导出。"""
     args = request.args
-    page = max(1, int(args.get("page", 1) or 1))
-    page_size = min(200, max(10, int(args.get("page_size", 50) or 50)))
-    export = args.get("export") in {"1", "true"}
-    company_id = company_id_from()
-    where, params = ["company_id=?"], [company_id]
-
-    def add(cond: str, *vals: Any) -> None:
-        where.append(cond)
-        params.extend(vals)
-
-    if args.get("kind") in {"issue", "receive"}:
-        add("kind=?", args.get("kind"))
-    if args.get("date_from"):
-        add("inv_date>=?", args.get("date_from"))
-    if args.get("date_to"):
-        add("inv_date<=?", args.get("date_to"))
-    if args.get("inv_no"):
-        add("inv_no LIKE ?", f"%{args.get('inv_no').strip()}%")
-    for param, column in [("amount_min", "amount"), ("amount_max", "amount"),
-                          ("tax_min", "tax"), ("tax_max", "tax")]:
-        value = args.get(param)
-        if value not in (None, ""):
-            try:
-                add(f"{column}>=?" if param.endswith("_min") else f"{column}<=?", float(value))
-            except ValueError:
-                pass
-    if args.get("keyword"):
-        kw = f"%{args.get('keyword').strip()}%"
-        add("(counterparty LIKE ? OR project LIKE ?)", kw, kw)
-    if args.get("unit"):
-        add("counterparty LIKE ?", f"%{args.get('unit').strip()}%")
-    where_sql = " AND ".join(where)
-
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
-        total = conn.execute(f"SELECT COUNT(*) FROM invoice_rows WHERE {where_sql}", params).fetchone()[0]
-        limit_clause = "" if export else " LIMIT ? OFFSET ?"
-        extra = [] if export else [page_size, (page - 1) * page_size]
-        rows = conn.execute(
-            f"""
-            SELECT id, kind, inv_date, counterparty, amount, tax, project, inv_no, imported_at
-            FROM invoice_rows WHERE {where_sql}
-            ORDER BY inv_date DESC, id DESC{limit_clause}
-            """,
-            [*params, *extra],
-        ).fetchall()
-        sums = conn.execute(
-            f"""
-            SELECT kind, COUNT(*) AS n, IFNULL(SUM(amount),0) AS total_amount,
-                   IFNULL(SUM(tax),0) AS total_tax
-            FROM invoice_rows WHERE {where_sql} GROUP BY kind
-            """,
-            params,
-        ).fetchall()
-    finally:
-        conn.close()
-    return jsonify({
-        "success": True, "total": total, "page": page, "page_size": page_size,
-        "rows": [dict(r) for r in rows],
-        "summary": {s["kind"]: {"count": s["n"], "amount": s["total_amount"],
-                                "tax": s["total_tax"]} for s in sums},
-    })
+    with sqlite3.connect(DB_PATH) as view_conn:
+        view_conn.row_factory = sqlite3.Row
+        try:
+            return jsonify(business_data.invoice_view(view_conn, company_id_from(), args))
+        except ValueError as exc:
+            return jsonify(success=False, error=str(exc)), 400
 
 
 # ---------------------------------------------------------------------------
@@ -882,11 +1560,14 @@ def api_expense_overrides():
 
 @app.route("/api/config/engine", methods=["GET", "POST"])
 def api_config_engine():
+    """v1.1.2 经营参数（回收率/安全线/固定支出口径）按公司存储；
+    该公司未单独设置时读旧全局 'engine'（老配置不丢）。AI/企业微信仍为全局。"""
+    company_id = company_id_from()
     conn = sqlite3.connect(DB_PATH)
     try:
         if request.method == "POST":
             payload = request.get_json(silent=True) or {}
-            settings = engine.load_settings(conn)
+            settings = engine.load_settings(conn, company_id)
             if isinstance(payload.get("recovery_rates"), dict):
                 for scenario, buckets in payload["recovery_rates"].items():
                     if scenario in settings["recovery_rates"] and isinstance(buckets, dict):
@@ -904,18 +1585,20 @@ def api_config_engine():
             if payload.get("fixed_in_cashflow") is not None:
                 settings["fixed_in_cashflow"] = bool(payload["fixed_in_cashflow"])
             conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('engine', ?) "
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (json.dumps({"recovery_rates": settings["recovery_rates"],
+                (f"engine:{company_id}",
+                 json.dumps({"recovery_rates": settings["recovery_rates"],
                              "safety_months": settings["safety_months"],
                              "fixed_in_cashflow": settings["fixed_in_cashflow"]},
                             ensure_ascii=False),),
             )
             conn.commit()
-        settings = engine.load_settings(conn)
+        settings = engine.load_settings(conn, company_id)
         return jsonify({"success": True, "recovery_rates": settings["recovery_rates"],
                         "safety_months": settings["safety_months"],
-                        "fixed_in_cashflow": settings["fixed_in_cashflow"]})
+                        "fixed_in_cashflow": settings["fixed_in_cashflow"],
+                        "company_id": company_id})
     finally:
         conn.close()
 
@@ -972,7 +1655,7 @@ def api_counterparty_aliases():
                    for r in rows]
 
         name_counter: dict[str, int] = {}
-        for table in ("invoice_rows", "bank_txns"):
+        for table in ("invoice_rows", "bank_txns", "contracts"):
             for row in conn.execute(
                 f"SELECT counterparty, COUNT(*) FROM {table} WHERE company_id=? GROUP BY counterparty",
                 (company_id,),
@@ -997,12 +1680,10 @@ def api_config_ai():
                         "enabled": ai_layer.read_sources_config(DB_PATH)["enabled"]})
     cfg = ai_layer.read_sources_config(DB_PATH)
     masked = dict(cfg)
-    masked["api_key"] = (cfg["api_key"][:4] + "****") if cfg["api_key"] else ""
+    masked["api_key"] = "****" if cfg["api_key"] else ""
     return jsonify({"success": True, "config": masked, "enabled": cfg["enabled"],
                     "providers": {k: {"label": v["label"], "base_url": v["base_url"],
-                                      "default_model": v["default_model"],
                                       "group": v.get("group", ""),
-                                      "models": v.get("models", []),
                                       "hint": v.get("hint", "")}
                                   for k, v in ai_layer.PROVIDER_PRESETS.items()}})
 
@@ -1022,16 +1703,9 @@ def api_config_ai_test():
 def api_config_ai_models():
     """拉取厂商模型列表：填了 Key 就能选，不用背模型名。"""
     payload = request.get_json(silent=True) or {}
-    saved = ai_layer.read_sources_config(DB_PATH)
-    provider = payload.get("provider") or saved.get("provider") or "agnes"
-    api_key = (payload.get("api_key") or "").strip()
-    if not api_key or "*" in api_key:
-        api_key = saved.get("api_key") or ""
-    base_url = ai_layer.normalize_base_url(
-        provider, payload.get("base_url") or (saved.get("base_url") if provider == saved.get("provider") else "")
-    )
-    result = ai_layer.list_models(base_url, api_key)
-    return jsonify({"success": True, "base_url": base_url, **result})
+    config = ai_layer.config_for_request(ai_layer.read_sources_config(DB_PATH), payload)
+    result = ai_layer.list_models(config["base_url"], config["api_key"])
+    return jsonify({"success": True, "base_url": config["base_url"], **result})
 
 
 @app.route("/api/config/wecom", methods=["GET", "POST"])
@@ -1139,6 +1813,695 @@ def api_briefing_push():
 
 
 # ---------------------------------------------------------------------------
+# v1.2.9 驾驶舱扩展分析：发票 / 资金 / 合同三组图表数据（只读）
+# ---------------------------------------------------------------------------
+
+@app.route("/api/analytics/invoice")
+def api_analytics_invoice():
+    try:
+        return jsonify({"success": True,
+                        "data": analytics.invoice_analytics(DB_PATH, company_id_from())})
+    except Exception as exc:
+        logger.exception("发票分析计算失败")
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/analytics/cash")
+def api_analytics_cash():
+    try:
+        return jsonify({"success": True,
+                        "data": analytics.cash_analytics(DB_PATH, company_id_from())})
+    except Exception as exc:
+        logger.exception("资金分析计算失败")
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/analytics/contract")
+def api_analytics_contract():
+    try:
+        return jsonify({"success": True,
+                        "data": analytics.contract_analytics(DB_PATH, company_id_from())})
+    except Exception as exc:
+        logger.exception("合同分析计算失败")
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+# ---------------------------------------------------------------------------
+# 纳税申报表（v1.2.4 吸纳自「小河狸发票助手」）
+# 解析与勾稽在 backend/tax_filing_importer.py，入库与查询在 backend/tax_filing.py。
+# ---------------------------------------------------------------------------
+
+@app.route("/api/tax-filings")
+def api_tax_filings():
+    limit = request.args.get("limit", type=int) or 200
+    return jsonify({"success": True, "data": tax_filing.list_filings(DB_PATH, company_id_from(), limit)})
+
+
+@app.route("/api/tax-filings/summary")
+def api_tax_filings_summary():
+    return jsonify({"success": True, "data": tax_filing.summary(DB_PATH, company_id_from())})
+
+
+@app.route("/api/tax-filings/dashboard")
+def api_tax_filings_dashboard():
+    """驾驶舱「纳税申报」看板：按属期汇总应补退、申报销售额、勾稽与明细。"""
+    return jsonify({"success": True, "data": tax_filing.dashboard(DB_PATH, company_id_from())})
+
+
+@app.route("/api/tax-filings/<int:filing_id>")
+def api_tax_filing_detail(filing_id: int):
+    data = tax_filing.filing_detail(DB_PATH, filing_id, company_id_from())
+    if not data:
+        return jsonify({"success": False, "error": "申报表不存在"}), 404
+    return jsonify({"success": True, "data": data})
+
+
+@app.route("/api/tax-filings/<int:filing_id>", methods=["DELETE"])
+def api_tax_filing_delete(filing_id: int):
+    if not tax_filing.delete_filing(DB_PATH, filing_id, company_id_from()):
+        return jsonify({"success": False, "error": "申报表不存在"}), 404
+    return jsonify({"success": True, "data": {"deleted": filing_id}})
+
+
+@app.route("/api/tax-filings/import", methods=["POST"])
+def api_tax_filings_import():
+    """手工上传申报表 PDF（税局同步之外的备份入口）。"""
+    file = request.files.get("file")
+    if file is None or not file.filename:
+        return jsonify({"success": False, "error": "缺少文件"}), 400
+    if Path(file.filename).suffix.lower() != ".pdf":
+        return jsonify({"success": False, "error": "申报表只支持 PDF"}), 400
+    company_id = company_id_from()
+    ok, msg = require_company_ready(company_id)
+    if not ok:
+        return jsonify({"success": False, "error": msg}), 400
+    save_path = _saved_upload_path("tax_filing", file.filename)
+    file.save(str(save_path))
+    try:
+        result = tax_filing.parse_and_store(DB_PATH, save_path, company_id,
+                                            original_name=file.filename, home=get_app_home())
+    except Exception as exc:
+        logger.exception("申报表导入失败")
+        try:
+            save_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return jsonify({"success": False, "error": str(exc)}), 400
+    return jsonify({"success": True, "data": result})
+
+
+# ---------------------------------------------------------------------------
+# 电子税务局同步（v1.2.4 吸纳自「小河狸发票助手 1.8.3」）
+# 采集跑在独立子进程（Playwright 驱动本机 Edge/Chrome），主进程只负责起任务、
+# 读状态文件、把产物喂给现有导入链路；关掉窗口不影响已提交的任务跑完。
+# ---------------------------------------------------------------------------
+ETAX_ITEMS = {
+    "invoice_out": "发票明细·开具",
+    "invoice_in": "发票明细·取得",
+    "usage": "认证发票（用途确认）",
+    "filing": "纳税申报表",
+    "originals": "电子发票原件 PDF/OFD/XML",
+}
+
+_ETAX: dict[str, Any] = {}
+
+
+def _etax_modules() -> dict[str, Any]:
+    """懒加载采集模块：缺 playwright 时只有本功能不可用，不拖垮主界面。"""
+    if not _ETAX:
+        try:
+            from .etax import config as cfg
+            from .etax import jobs as jb
+            from .etax import secrets as sc
+
+            _ETAX.update(config=cfg, jobs=jb, secrets=sc, error="")
+        except Exception as exc:  # pragma: no cover - 打包缺依赖时的兜底
+            logger.exception("电子税务局采集模块不可用")
+            _ETAX.update(config=None, jobs=None, secrets=None, error=str(exc))
+    return _ETAX
+
+
+def _etax_state() -> dict:
+    mods = _etax_modules()
+    if not mods["config"]:
+        return {}
+    try:
+        return json.loads(mods["config"].STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _etax_save_state(patch: dict) -> None:
+    """把少量状态写回 data/etax/state.json（上次勾选、上次同步时间等）。"""
+    mods = _etax_modules()
+    if not mods["config"]:
+        return
+    state = _etax_state()
+    state.update(patch)
+    try:
+        mods["config"].ETAX_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = mods["config"].STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(mods["config"].STATE_FILE)
+    except OSError:
+        pass
+
+
+def _etax_remember(job_id: str, summary: str, complete: bool = True) -> None:
+    state = _etax_state()
+    done = list(state.get("ingested_jobs") or [])
+    if complete and job_id not in done:
+        done.append(job_id)
+    _etax_save_state({
+        "ingested_jobs": done[-50:],
+        "last_sync": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "last_job": job_id,
+        "last_summary": summary,
+    })
+
+
+def _etax_start(kind: str):
+    """启动登录 / 同步任务（kind: login | sync）。"""
+    mods = _etax_modules()
+    if not mods["jobs"] or not mods["config"]:
+        return jsonify({"success": False, "error": "采集模块未加载：" + (mods.get("error") or "")}), 503
+    payload = request.get_json(silent=True) or {}
+    company_id = company_id_from()
+    ok, msg = require_company_ready(company_id)
+    if not ok:
+        return jsonify({"success": False, "error": msg}), 400
+
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT id,name,tax_no FROM companies WHERE id=?", (company_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return jsonify({"success": False, "error": "当前公司不存在"}), 400
+    tax_id = (row["tax_no"] or "").strip()
+    home = mods["config"].etax_url_for_tax_id(tax_id)
+    if not home:
+        return jsonify({"success": False,
+                        "error": f"税号 {tax_id} 未能匹配到电子税务局入口（该地区暂未收录），请改用「导入」页手工上传"}), 400
+
+    opts = {"kind": kind, "tax_id": tax_id, "home": home,
+            "company_id": company_id, "company_name": row["name"]}
+    # v1.3.5：对齐发票助手 2.6.3 —— 办税浏览器可选自动/Chrome/Edge/自定义路径。
+    # 自定义路径用于 Edge 被卸载或只装了 360 极速、QQ 浏览器这类 Chromium 内核的情况。
+    browser = payload.get("browser", "")
+    if browser not in ("", "chrome", "edge", "custom"):
+        return jsonify({"success": False, "error": "未知的浏览器选项"}), 400
+    if browser == "custom":
+        path = (payload.get("browser_path") or "").strip()
+        if not path:
+            return jsonify({"success": False, "error": "请填写浏览器 exe 的完整路径"}), 400
+        if not os.path.isfile(path):
+            return jsonify({"success": False, "error": f"找不到这个文件：{path}"}), 400
+        if not path.lower().endswith(".exe"):
+            return jsonify({"success": False, "error": "请选择浏览器的 .exe 文件"}), 400
+        opts["browser"] = "custom"
+        opts["browser_path"] = path
+    elif browser:
+        if not mods["config"].find_browser(browser):
+            return jsonify({"success": False, "error": f"本机未找到 {browser}，请更换浏览器。"}), 400
+        opts["browser"] = browser
+    saved = mods["secrets"].load() if mods["secrets"] else {}
+    password = payload.get("password") or saved.get("password", "")
+
+    if kind == "login":
+        account = (payload.get("account") or saved.get("account") or "").strip()
+        if not account or not password:
+            return jsonify({"success": False, "error": "请填写身份证号/手机号与个人用户密码"}), 400
+        opts["account"] = account
+    else:
+        opts["account"] = (payload.get("account") or saved.get("account") or "").strip()
+        opts["items"] = payload.get("items") or list(ETAX_ITEMS)
+        opts["from"] = (payload.get("from") or "").strip()
+        opts["to"] = (payload.get("to") or "").strip()
+
+    # v1.2.5：记住密码对「仅登录」和「开始同步」都生效。
+    # 1.8.3 只在 login 分支保存，用户直接在同步抽屉里勾选时密码被静默丢弃。
+    remembered = False
+    if payload.get("remember") and password and opts.get("account") and mods["secrets"]:
+        remembered = bool(mods["secrets"].save(opts["account"], password))
+
+    res = mods["jobs"].start_job(kind, opts, password=password)
+    if not res.get("ok"):
+        return jsonify({"success": False, "error": res.get("error") or "启动失败",
+                        "job_id": res.get("job_id")}), 409
+    if kind == "sync":
+        # v1.2.6：记住本次勾选，下次打开抽屉默认恢复
+        _etax_save_state({"last_items": opts.get("items") or []})
+    res["remembered"] = remembered
+    return jsonify({"success": True, "data": res})
+
+
+def _etax_job_company_id(job_id: str) -> int | None:
+    """任务启动时选定的公司，入库时按它写入，避免期间切换公司导致串数据。"""
+    mods = _etax_modules()
+    if not mods["jobs"]:
+        return None
+    try:
+        opts = json.loads((mods["jobs"].job_dir(job_id) / "opts.json").read_text(encoding="utf-8"))
+        cid = int(opts.get("company_id") or 0)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+    return cid if cid > 0 else None
+
+
+def _etax_invoice_no(filename: str) -> str:
+    filename = filename or ""
+    match = (re.search(r"(?:^|_)dzfp_(\d{20}|\d{8})_", filename, re.IGNORECASE)
+             or re.search(r"(?<!\d)(\d{20})(?!\d)", filename)
+             or re.search(r"(?<!\d)(\d{8})(?!\d)", filename))
+    return match.group(1) if match else ""
+
+
+def _etax_match_company(companies, subjects: list[set[str]], fallback: int) -> int:
+    """只有文件主体税号覆盖至少 85% 的发票行且公司唯一，才改变入库公司。"""
+    if not subjects:
+        return fallback
+    matches = [cid for cid, (_, taxes) in companies.items()
+               if sum(bool(taxes & row_taxes) for row_taxes in subjects) / len(subjects) >= 0.85]
+    return matches[0] if len(matches) == 1 else fallback
+
+
+def _etax_invoice_index(conn, company_ids: set[int]) -> dict:
+    from . import invoice_fields as fields
+
+    index = defaultdict(set)
+    for company_id in company_ids:
+        rows = conn.execute('SELECT id,kind,inv_no,detail_json FROM invoice_rows WHERE company_id=?', (company_id,))
+        for invoice_id, kind, number, detail_json in rows:
+            try:
+                detail = json.loads(detail_json or '{}')
+            except (TypeError, ValueError):
+                detail = {}
+            for no in fields._stored_invoice_numbers(detail if isinstance(detail, dict) else {}, number):
+                index[company_id, kind, no].add(invoice_id)
+                index[company_id, None, no].add(invoice_id)
+    return index
+
+
+def _etax_store_original(conn, path: Path, source_company: int, target_company: int, invoice_id: int | None) -> bool:
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    previous = None
+    if invoice_id is not None and source_company != target_company:
+        previous = conn.execute('''SELECT id FROM documents WHERE company_id=? AND kind='invoice'
+                                  AND content_hash=? AND invoice_id IS NULL''', (source_company, digest)).fetchone()
+        if previous:
+            # Reuse the original already saved by the old task, including its stored file.
+            conn.execute('''UPDATE OR IGNORE documents SET company_id=?,superseded=0
+                            WHERE id=? AND invoice_id IS NULL''', (target_company, previous[0]))
+    doc_id, _ = business_data.save_document(
+        conn, get_app_home(), target_company, 'invoice', path.name, raw, {}, content_hash=digest)
+    if invoice_id is None:
+        return False
+    linked = conn.execute('''UPDATE documents SET invoice_id=? WHERE id=?
+                             AND (invoice_id IS NULL OR invoice_id=?)''', (invoice_id, doc_id, invoice_id))
+    if linked.rowcount and previous and previous[0] != doc_id:
+        conn.execute('UPDATE documents SET superseded=1 WHERE id=? AND invoice_id IS NULL', (previous[0],))
+    return bool(linked.rowcount)
+
+
+def _ingest_etax_result(company_id: int, result: dict) -> dict:
+    """把采集产物喂给现有导入链路：发票明细 / 用途确认 / 申报表归档 / 电子原件。"""
+    from . import invoice_fields as fields, invoice_usage
+
+    stats = {"invoices": [], "usage": [], "filings": [], "originals": 0, "attached": 0,
+             "errors": [], "warnings": []}
+    pieces: list[str] = []
+    file_count = 0
+    original_directions = {"originals_out": "issue", "originals_in": "receive"}
+    invoice_targets: dict[str, set[int]] = defaultdict(set)
+    deferred_originals: list[tuple[str | None, Path]] = []
+    auto_matched: set[int] = set()
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        companies = {cid: (name, importer.split_tax_ids(tax_no))
+                     for cid, name, tax_no in conn.execute('SELECT id,name,tax_no FROM companies')}
+
+    def note_company(target: int, filename: str):
+        if target != company_id and target not in auto_matched:
+            auto_matched.add(target)
+            stats["warnings"].append(f'{filename} 的主体税号唯一匹配公司「{companies[target][0]}」，已归入该公司')
+
+    # 先处理台账，原件按对应方向的实际入库公司匹配。
+    for key, files in (result or {}).items():
+        for raw in files or []:
+            file_count += 1
+            p = Path(str(raw))
+            if not p.exists():
+                stats["errors"].append(f"采集文件已不存在：{p.name}")
+                continue
+            suffix = p.suffix.lower()
+            if key.startswith("originals") and suffix in {".pdf", ".ofd", ".xml"}:
+                deferred_originals.append((original_directions.get(key), p))
+                continue
+            try:
+                if key in ("invoice_out", "invoice_in") and suffix in {".xlsx", ".xlsm", ".xls"}:
+                    direction = "issue" if key == "invoice_out" else "receive"
+                    sheets = business_data.read_tax_invoice_sheets(p)
+                    rows = business_data.tax_basic_invoice_rows(dict(sheets).get('发票基础信息', []))
+                    tax_field = 'seller_tax_id' if direction == 'issue' else 'buyer_tax_id'
+                    subjects = [importer.split_tax_ids(fields.get_field(row, tax_field)) for row in rows]
+                    target = _etax_match_company(companies, subjects, company_id)
+                    summary = importer.import_invoice_file(Path(DB_PATH), p, direction, target, sheets=sheets)
+                    invoice_targets[direction].add(target)
+                    note_company(target, p.name)
+                    _restore_batch_filename(summary, target, p.name, p, {"kind": direction})
+                    stats["invoices"].append({
+                        "file": p.name, "direction": direction, "company_id": target,
+                        "inserted": summary.get("inserted", 0),
+                        "updated": summary.get("updated", 0),
+                        "raw_rows": summary.get("raw_rows", 0),
+                    })
+                    for warning in summary.get("warnings") or []:
+                        stats["warnings"].append(f"{p.name}: {warning}")
+                elif key == "usage" and suffix in {".xlsx", ".xlsm", ".xls"}:
+                    workbook = invoice_usage.read_usage_workbook(p)
+                    subjects = [importer.split_tax_ids(workbook[0].get('纳税人识别号'))]
+                    target = _etax_match_company(companies, subjects, company_id)
+                    summary = invoice_usage.import_certified(DB_PATH, p, target, p.name, workbook=workbook)
+                    note_company(target, p.name)
+                    stats["usage"].append({
+                        "file": p.name, "period": summary.get("period", ""), "company_id": target,
+                        "empty": summary.get("empty", False),
+                        "inserted": summary.get("inserted", 0),
+                        "updated": summary.get("updated", 0),
+                        "duplicated": summary.get("duplicated", 0),
+                        "unmatched": summary.get("unmatched", 0),
+                    })
+                elif key == "filing" and suffix == ".pdf":
+                    # v1.2.4：申报表不再只归档，解析入库并跑勾稽体检
+                    parsed = tax_filing.parse_and_store(
+                        DB_PATH, p, company_id, original_name=p.name, home=get_app_home())
+                    stats["filings"].append({
+                        "file": p.name,
+                        "period": parsed.get("period_key", ""),
+                        "forms": len(parsed.get("forms") or []),
+                        "due": parsed.get("due_total"),
+                        "checks": parsed.get("check_summary") or {},
+                    })
+            except Exception as exc:
+                logger.warning("etax ingest failed %s: %s", p.name, exc)
+                stats["errors"].append(f"{p.name}: {exc}")
+
+    touched_companies = {company_id}.union(*invoice_targets.values())
+    current_original_names = {p.name for _, p in deferred_originals}
+    attached_invoices: set[int] = set()
+    if deferred_originals or stats["invoices"]:
+        try:
+            with closing(sqlite3.connect(DB_PATH)) as conn:
+                index = _etax_invoice_index(conn, touched_companies)
+                for direction, p in deferred_originals:
+                    candidates = invoice_targets.get(direction) or {company_id}
+                    number = _etax_invoice_no(p.name)
+                    matches = [(cid, inv_id) for cid in candidates
+                               for inv_id in index.get((cid, direction, number), ())]
+                    target, invoice_id = matches[0] if len(matches) == 1 else (company_id, None)
+                    if invoice_id is None and len(candidates) == 1:
+                        target = next(iter(candidates))
+                    try:
+                        with conn:
+                            if _etax_store_original(conn, p, company_id, target, invoice_id):
+                                attached_invoices.add(invoice_id)
+                        stats["originals"] += 1
+                    except Exception as exc:
+                        logger.warning("etax ingest failed %s: %s", p.name, exc)
+                        stats["errors"].append(f"{p.name}: {exc}")
+
+                # 兼容先同步原件、后同步台账的历史记录，补扫本次涉及公司的待关联原件。
+                with conn:
+                    for cid in set().union(*invoice_targets.values()):
+                        pending = conn.execute('''
+                            SELECT id,file_name FROM documents WHERE company_id=? AND kind='invoice'
+                            AND invoice_id IS NULL AND COALESCE(superseded,0)=0
+                        ''', (cid,)).fetchall()
+                        for doc_id, file_name in pending:
+                            if file_name in current_original_names:
+                                continue
+                            matches = index.get((cid, None, _etax_invoice_no(file_name)), ())
+                            if len(matches) == 1:
+                                invoice_id = next(iter(matches))
+                                conn.execute('UPDATE documents SET invoice_id=? WHERE id=? AND invoice_id IS NULL',
+                                             (invoice_id, doc_id))
+                                attached_invoices.add(invoice_id)
+                    business_data.dedup_invoice_originals(conn, company_ids=touched_companies)
+        except Exception as exc:
+            logger.warning("etax original linking failed: %s", exc)
+            stats["errors"].append(f"电子原件关联失败：{exc}")
+    stats["attached"] = len(attached_invoices)
+
+    if stats["invoices"]:
+        rows = sum(int(x.get("raw_rows") or 0) for x in stats["invoices"])
+        inserted = sum(int(x.get("inserted") or 0) for x in stats["invoices"])
+        updated = sum(int(x.get("updated") or 0) for x in stats["invoices"])
+        pieces.append(f"发票明细识别 {rows} 行，新增 {inserted} 行，更新 {updated} 行")
+    if stats["usage"]:
+        inserted = sum(int(x.get("inserted") or 0) for x in stats["usage"])
+        updated = sum(int(x.get("updated") or 0) for x in stats["usage"])
+        duplicated = sum(int(x.get("duplicated") or 0) for x in stats["usage"])
+        periods = "、".join(sorted({x["period"] for x in stats["usage"] if x["period"]}))
+        if periods:
+            pieces.append(f"用途确认识别 {inserted + updated + duplicated} 条（新增 {inserted} / 更新 {updated}），所属期 {periods}")
+        empty = sum(x["empty"] for x in stats["usage"])
+        if empty:
+            pieces.append(f"用途确认 {empty} 份为空（0 条）")
+    if stats["filings"]:
+        periods = "、".join(sorted({x.get("period") or "" for x in stats["filings"] if x.get("period")}))
+        due = sum(float(x.get("due") or 0) for x in stats["filings"])
+        checks = [x.get("checks") or {} for x in stats["filings"]]
+        fails = sum(int(c.get("fail") or 0) for c in checks)
+        pieces.append(f"申报表 {len(stats['filings'])} 份已解析（属期 {periods or '—'}，"
+                      f"应补退合计 {due:,.2f} 元" + (f"，勾稽异常 {fails} 项" if fails else "，勾稽通过") + "）")
+    if stats["originals"]:
+        pieces.append(f"电子原件 {stats['originals']} 个，自动关联 {stats['attached']} 张发票")
+    elif stats["attached"]:
+        pieces.append(f"补关联 {stats['attached']} 张发票的电子原件")
+    if not file_count:
+        stats["warnings"].append("税局未返回导出文件，请确认查询期间内有数据，或登录态已过期")
+    if stats["errors"]:
+        pieces.append(f"{len(stats['errors'])} 个文件导入失败")
+    if not pieces and not stats["errors"]:
+        pieces.append("已处理文件，但没有识别到可导入数据")
+    pieces.extend(stats["warnings"])
+    stats["summary"] = "；".join(pieces)
+    return stats
+
+
+@app.route("/api/etax/env")
+def api_etax_env():
+    """采集环境：浏览器、当前公司税号与省局入口、上次同步、已记住的账号。"""
+    mods = _etax_modules()
+    if not mods["config"]:
+        return jsonify({"success": False, "error": "采集模块未加载：" + (mods.get("error") or "")}), 503
+    company_id = company_id_from()
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT id,name,tax_no FROM companies WHERE id=?", (company_id,)).fetchone()
+    finally:
+        conn.close()
+    company = dict(row) if row else {}
+    tax_id = (company.get("tax_no") or "").strip()
+    browser = mods["config"].find_browser()
+    saved = mods["secrets"].load() if mods["secrets"] else {}
+    return jsonify({
+        "success": True,
+        "data": {
+            "available": bool(browser),
+            "browser": browser[0] if browser else "",
+            "browser_kind": browser[1] if browser else "",
+            # v1.3.5：前端据此禁用本机没装的选项，并在一个都没有时默认「自定义路径」
+            "browsers": [kind for kind in ("chrome", "edge") if mods["config"].find_browser(kind)],
+            "company_id": company_id,
+            "company_name": company.get("name") or "",
+            "tax_id": tax_id,
+            "region": mods["config"].region_from_tax_id(tax_id) or "",
+            "home": mods["config"].etax_url_for_tax_id(tax_id) or mods["config"].DEFAULT_ETAX_HOME,
+            "saved_account": saved.get("account") or "",
+            "has_password": bool(saved.get("password")),
+            "can_remember": bool(mods["secrets"] and mods["secrets"].available()),
+            "last_sync": _etax_state(),
+            "running": mods["jobs"].running_job() if mods["jobs"] else None,
+            "items": ETAX_ITEMS,
+        },
+    })
+
+
+@app.route("/api/etax/login", methods=["POST"])
+def api_etax_login():
+    return _etax_start("login")
+
+
+@app.route("/api/etax/sync", methods=["POST"])
+def api_etax_sync():
+    return _etax_start("sync")
+
+
+@app.route("/api/etax/job")
+def api_etax_job():
+    mods = _etax_modules()
+    if not mods["jobs"]:
+        return jsonify({"success": False, "error": "采集模块未加载"}), 503
+    job_id = (request.args.get("job_id") or "").strip()
+    state = mods["jobs"].read_state(job_id) if job_id else (mods["jobs"].latest_job() or {"stage": "idle"})
+    return jsonify({"success": True, "data": state})
+
+
+@app.route("/api/etax/job/confirm-login", methods=["POST"])
+def api_etax_job_confirm_login():
+    mods = _etax_modules()
+    if not mods["jobs"]:
+        return jsonify({"success": False, "error": "采集模块未加载"}), 503
+    payload = request.get_json(silent=True) or {}
+    job_id = (payload.get("job_id") or "").strip()
+    if not job_id:
+        return jsonify({"success": False, "error": "缺少任务号"}), 400
+    state = mods["jobs"].read_state(job_id)
+    # v1.3.4（复刻发票助手 2.x）：短信/业务验证确认，采集子进程等 confirm_verification
+    if state.get("stage") == "running" and state.get("need_input") == "business_verification":
+        return jsonify({"success": mods["jobs"].write_input(job_id, {"confirm_verification": True})})
+    if state.get("stage") not in ("login_form", "need_slider") or state.get("need_input") != "login_confirmation":
+        return jsonify({"success": False, "error": "当前任务不在等待登录确认"}), 409
+    return jsonify({"success": mods["jobs"].write_input(job_id, {"confirm_login": True})})
+
+
+@app.route("/api/etax/job/show-window", methods=["POST"])
+def api_etax_job_show_window():
+    """让采集子进程把税务局浏览器重新切到前台（用户点了「打开税务局窗口」）。"""
+    mods = _etax_modules()
+    if not mods["jobs"]:
+        return jsonify({"success": False, "error": "采集模块未加载"}), 503
+    payload = request.get_json(silent=True) or {}
+    job_id = (payload.get("job_id") or "").strip()
+    if not job_id:
+        return jsonify({"success": False, "error": "缺少任务号"}), 400
+    state = mods["jobs"].read_state(job_id)
+    # v1.3.5：不再限定「正在等登录确认」——发票助手 2.6.x 的窗口守护线程在
+    # 整个任务期间都能响应 show_window，用户在同步中途也能把税局窗口叫出来看。
+    if not state or state.get("stage") in ("done", "error", "cancelled"):
+        return jsonify({"success": False, "error": "任务已结束"}), 409
+    if not mods["jobs"].write_input(job_id, {"show_window": True}):
+        return jsonify({"success": False, "error": "写入任务指令失败"}), 500
+    return jsonify({"success": True})
+
+
+@app.route("/api/etax/job/cancel", methods=["POST"])
+def api_etax_job_cancel():
+    mods = _etax_modules()
+    if not mods["jobs"]:
+        return jsonify({"success": False, "error": "采集模块未加载"}), 503
+    payload = request.get_json(silent=True) or {}
+    job_id = (payload.get("job_id") or "").strip()
+    if not job_id:
+        return jsonify({"success": False, "error": "缺少任务号"}), 400
+    return jsonify({"success": mods["jobs"].cancel_job(job_id)})
+
+
+@app.route("/api/etax/job/log")
+def api_etax_job_log():
+    """导出同步诊断日志（v1.3.5：与发票助手一致，头部带步骤汇总与失败原因）。"""
+    mods = _etax_modules()
+    if not mods["jobs"]:
+        return jsonify({"success": False, "error": "采集模块未加载"}), 503
+    job_id = (request.args.get("job_id") or "").strip()
+    if not job_id:
+        return jsonify({"success": False, "error": "缺少任务号"}), 400
+    if not re.fullmatch(r"\d{8}_\d{6}_[a-f0-9]{6}", job_id):
+        return jsonify({"success": False, "error": "同步任务号无效"}), 400
+    path = mods["jobs"].job_dir(job_id) / "log.txt"
+    if not path.exists():
+        return jsonify({"success": False, "error": "这次任务没有日志文件"}), 404
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return jsonify({"success": False, "error": f"读取日志失败：{exc}"}), 500
+    state = mods["jobs"].read_state(job_id) or {}
+    opts = {}
+    try:
+        opts = json.loads((mods["jobs"].job_dir(job_id) / "opts.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    items = state.get("items") or []
+    status_names = {"done": "成功", "warning": "有提示", "failed": "失败", "running": "进行中"}
+    counts: dict[str, int] = {}
+    for item in items:
+        key = str(item.get("status") or "")
+        counts[key] = counts.get(key, 0) + 1
+    summary = "、".join(f"{status_names[name]} {counts[name]}"
+                       for name in ("done", "warning", "failed", "running") if counts.get(name)) or "无"
+    failures = [f"  ✗ {item.get('label') or item.get('key')}：{item.get('detail') or '未记录原因'}"
+                for item in items if item.get("status") == "failed"]
+    labels = [str(it.get("label") or it.get("key") or "") for it in items]
+    try:
+        import platform as _platform
+        system = _platform.platform()
+    except Exception:
+        system = ""
+    header = [
+        "小河狸首席执行官 · 税局同步诊断日志",
+        f"导出版本：{APP_VERSION}",
+        f"导出时间：{datetime.now():%Y-%m-%d %H:%M:%S}",
+        f"电脑系统：{system}",
+        f"任务编号：{job_id}",
+        f"数据公司：{opts.get('company_name') or state.get('company_name') or ''}"
+        f"（税号 {opts.get('tax_id') or ''}）",
+        f"税局入口：{opts.get('home') or ''}",
+        f"办税浏览器：{opts.get('browser') or '自动选择'}{(' · ' + str(opts.get('browser_path'))) if opts.get('browser_path') else ''}",
+        f"查询区间：{opts.get('from') or ''} 至 {opts.get('to') or ''}",
+        f"勾选项目：{'、'.join(labels)}",
+        f"任务阶段：{state.get('stage') or ''}",
+        f"失败原因：{state.get('error') or ''}",
+        f"步骤结果：{summary}",
+        *failures,
+        "",
+        "=" * 60,
+        "",
+    ]
+    # 日志尾部通常已经够定位问题；完整日志过大时只导出后 3000 行
+    body = "\n".join(lines[-3000:])
+    safe_company = re.sub(r"[\\/:*?\"<>|\\s]+", "_", str(opts.get("company_name") or "")).strip("_") or "任务"
+    name = f"首席执行官同步日志_{safe_company}_{job_id}.txt"
+    return jsonify({"success": True, "data": {"log": "\n".join(header) + body, "name": name}})
+
+
+_ETAX_INGEST_LOCK = threading.Lock()
+
+
+@app.route("/api/etax/ingest", methods=["POST"])
+def api_etax_ingest():
+    """把采集产物喂给现有导入链路（发票明细 / 用途确认 / 申报表 / 原件）。"""
+    mods = _etax_modules()
+    if not mods["jobs"]:
+        return jsonify({"success": False, "error": "采集模块未加载：" + (mods.get("error") or "")}), 503
+    payload = request.get_json(silent=True) or {}
+    job_id = (payload.get("job_id") or "").strip()
+    if not re.fullmatch(r"\d{8}_\d{6}_[a-f0-9]{6}", job_id):
+        return jsonify({"success": False, "error": "同步任务号无效"}), 400
+    state = mods["jobs"].read_state(job_id)
+    if state.get("stage") != "done":
+        return jsonify({"success": False, "error": "未找到已完成的同步任务"}), 400
+    result = state.get("result") or {}
+
+    company_id = _etax_job_company_id(job_id)
+    if company_id is None:
+        return jsonify({"success": False, "error": "同步任务未记录目标公司，无法安全导入"}), 400
+    ok, message = require_company_ready(company_id)
+    if not ok:
+        return jsonify({"success": False, "error": message}), 400
+
+    with _ETAX_INGEST_LOCK:
+        if job_id in (_etax_state().get("ingested_jobs") or []):
+            return jsonify({"success": True, "data": {"skipped": True, "summary": "该任务已入库"}})
+        stats = _ingest_etax_result(company_id, result)
+        _etax_remember(job_id, stats["summary"], complete=not stats["errors"])
+    return jsonify({"success": True, "data": stats})
+
+
+# ---------------------------------------------------------------------------
 # skill 只读端点（§7，守卫照发票助手 1.6.0）
 # ---------------------------------------------------------------------------
 
@@ -1184,3 +2547,7 @@ def api_skill_ceo_brief():
     if not latest:
         return jsonify({"success": False, "error": "尚无周报"}), 404
     return jsonify({"success": True, "company_id": company_id, **latest})
+
+
+from .business_api import register as register_business
+register_business(app, DB_PATH, company_id_from, require_company_ready)

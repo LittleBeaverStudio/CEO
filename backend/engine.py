@@ -69,8 +69,13 @@ def month_diff(a: str, b: str) -> int:
     return (int(b[:4]) * 12 + int(b[5:7])) - (int(a[:4]) * 12 + int(a[5:7]))
 
 
-def load_settings(conn: sqlite3.Connection) -> dict[str, Any]:
-    row = conn.execute("SELECT value FROM settings WHERE key='engine'").fetchone()
+def load_settings(conn: sqlite3.Connection, company_id: int = 1) -> dict[str, Any]:
+    """v1.1.2 经营参数按公司存储（key = engine:{company_id}）；
+    该公司还没存过时回退旧全局 'engine'（老用户升级不丢配置），再没有则用默认值。"""
+    row = conn.execute("SELECT value FROM settings WHERE key=?",
+                       (f"engine:{company_id}",)).fetchone()
+    if row is None:
+        row = conn.execute("SELECT value FROM settings WHERE key='engine'").fetchone()
     settings: dict[str, Any] = {}
     if row:
         try:
@@ -267,34 +272,9 @@ def _name_similar(a: str, b: str) -> bool:
     return na in nb or nb in na  # 全称/简称互含
 
 
-def match_receivables(issue_rows: list[dict[str, Any]], bank_rows: list[dict[str, Any]]
-                      ) -> tuple[list[dict[str, Any]], float]:
-    """对每张开具发票找银行收款；返回 (发票行[附matched], 已匹配金额)。"""
-    receipts = [r for r in bank_rows if r["direction"] == "in"]
-    used_receipt_ids: set[int] = set()
-    matched_total = 0.0
-    for inv in issue_rows:
-        inv_date = datetime.strptime(inv["inv_date"], "%Y-%m-%d").date()
-        matched = False
-        for rcpt in receipts:
-            if rcpt["id"] in used_receipt_ids:
-                continue
-            if abs(float(rcpt["amount"]) - float(inv["amount"])) > AMOUNT_TOLERANCE:
-                continue
-            try:
-                rcpt_date = datetime.strptime(rcpt["txn_date"], "%Y-%m-%d").date()
-            except (ValueError, TypeError):
-                continue
-            if abs((rcpt_date - inv_date).days) > MATCH_WINDOW_DAYS:
-                continue
-            if not _name_similar(inv["counterparty"], rcpt["counterparty"] or ""):
-                continue
-            used_receipt_ids.add(rcpt["id"])
-            matched = True
-            matched_total += float(inv["amount"])
-            break
-        inv["matched"] = matched
-    return issue_rows, matched_total
+def match_receivables(issue_rows, bank_rows, conn=None, company_id=1):
+    from .performance import match_invoices
+    return match_invoices(issue_rows, bank_rows, 'in', conn, company_id)
 
 
 def bucket_for(days: int) -> str:
@@ -320,41 +300,9 @@ def classify_spend(counterparty: str, summary: str) -> str:
     return SPEND_OTHER_LABEL
 
 
-def match_payables(receive_rows: list[dict[str, Any]], bank_rows: list[dict[str, Any]]
-                   ) -> tuple[list[dict[str, Any]], float]:
-    """应付侧轻匹配（与应收对称）：取得发票 − 银行已付（对方+金额+±90天）。
-
-    返回 (取得发票行[附matched], 已匹配付款额)。未匹配的取得发票 ≈ 还要付给供应商的钱。
-    """
-    payments = [r for r in bank_rows if r["direction"] == "out"]
-    used_ids: set[int] = set()
-    matched_total = 0.0
-    for inv in receive_rows:
-        try:
-            inv_date = datetime.strptime(inv["inv_date"], "%Y-%m-%d").date()
-        except (ValueError, TypeError):
-            inv["matched"] = False
-            continue
-        matched = False
-        for pay in payments:
-            if pay["id"] in used_ids:
-                continue
-            if abs(float(pay["amount"]) - float(inv["amount"])) > AMOUNT_TOLERANCE:
-                continue
-            try:
-                pay_date = datetime.strptime(pay["txn_date"], "%Y-%m-%d").date()
-            except (ValueError, TypeError):
-                continue
-            if abs((pay_date - inv_date).days) > MATCH_WINDOW_DAYS:
-                continue
-            if not _name_similar(inv["counterparty"], pay["counterparty"] or ""):
-                continue
-            used_ids.add(pay["id"])
-            matched = True
-            matched_total += float(inv["amount"])
-            break
-        inv["matched"] = matched
-    return receive_rows, matched_total
+def match_payables(receive_rows, bank_rows, conn=None, company_id=1):
+    from .performance import match_invoices
+    return match_invoices(receive_rows, bank_rows, 'out', conn, company_id)
 
 
 def compute_months_left(curve: list[dict[str, Any]], start_cash: float) -> float | None:
@@ -514,13 +462,13 @@ def build_dashboard(db_path: str, company_id: int = 1) -> dict[str, Any]:
 def _build_dashboard(conn: sqlite3.Connection, company_id: int = 1) -> dict[str, Any]:
     today = date.today()
     this_month = _month_key(today)
-    settings = load_settings(conn)
+    settings = load_settings(conn, company_id)
     fixed = load_fixed_expenses(conn, company_id)
 
     bank_rows = [dict(r) for r in conn.execute(
         "SELECT * FROM bank_txns WHERE company_id=?", (company_id,)).fetchall()]
     invoice_rows_all = [dict(r) for r in conn.execute(
-        "SELECT * FROM invoice_rows WHERE company_id=?", (company_id,)).fetchall()]
+        "SELECT * FROM invoice_rows WHERE company_id=? AND COALESCE(json_extract(detail_json,'$.status'),'') NOT LIKE '%作废%'", (company_id,)).fetchall()]
 
     # v1.0.5：先做往来单位归一（别名合并），再把「对方是本公司自己」的发票剔出应收/应付。
     # 银行流水不剔（钱是真发生的），只做名称归一供匹配用。
@@ -613,9 +561,9 @@ def _build_dashboard(conn: sqlite3.Connection, company_id: int = 1) -> dict[str,
             dashboard["warnings"].append("缺少完整历史月份，经营净流基线按 0 处理，跑道偏保守")
 
     # ---- 应收：轻匹配 + 账龄 ----
-    issue_rows, matched_total = match_receivables(issue_rows, bank_rows)
+    issue_rows, matched_total = match_receivables(issue_rows, bank_rows, conn, company_id)
     total_issued = sum(float(r["amount"]) for r in issue_rows)
-    unmatched = [r for r in issue_rows if not r["matched"]]
+    unmatched = [{**r, "amount": r.get("remaining_amount", r["amount"])} for r in issue_rows if not r["matched"]]
     total_receivable = sum(float(r["amount"]) for r in unmatched)
 
     bucket_amount: dict[str, float] = {b: 0.0 for b in BUCKETS}
@@ -683,29 +631,9 @@ def _build_dashboard(conn: sqlite3.Connection, company_id: int = 1) -> dict[str,
     for r in issue_rows:
         inv_monthly[r["inv_date"][:7]] += float(r["amount"])
     recv_monthly: dict[str, float] = defaultdict(float)
-    # 重新执行一次匹配收集"已收月份"（与 match_receivables 同规则，供趋势展示）
-    used_ids: set[int] = set()
-    for inv in sorted(issue_rows, key=lambda r: r["inv_date"]):
-        try:
-            inv_date = datetime.strptime(inv["inv_date"], "%Y-%m-%d").date()
-        except ValueError:
-            continue
-        for rcpt in bank_rows:
-            if rcpt["direction"] != "in" or id(rcpt) in used_ids:
-                continue
-            if abs(rcpt["amount"] - inv["amount"]) > AMOUNT_TOLERANCE:
-                continue
-            try:
-                rcpt_date = datetime.strptime(rcpt["txn_date"], "%Y-%m-%d").date()
-            except (ValueError, TypeError):
-                continue
-            if abs((rcpt_date - inv_date).days) > MATCH_WINDOW_DAYS:
-                continue
-            if not _name_similar(inv["counterparty"], rcpt["counterparty"] or ""):
-                continue
-            used_ids.add(id(rcpt))
-            recv_monthly[rcpt["txn_date"][:7]] += float(inv["amount"])
-            break
+    for inv in issue_rows:
+        for payment in inv.get('matched_payments', []):
+            recv_monthly[payment['date'][:7]] += payment['amount']
     trend_all = sorted(set(inv_monthly) | set(recv_monthly))[-TREND_MONTHS:]
     dashboard["collection"]["monthly"] = [
         {"month": m, "issued": round(inv_monthly.get(m, 0.0), 2),
@@ -756,9 +684,9 @@ def _build_dashboard(conn: sqlite3.Connection, company_id: int = 1) -> dict[str,
     dashboard["recovery_rates"] = settings["recovery_rates"]
 
     # ---- v1.0.1 应付侧（我欠供应商）：取得发票 − 银行已付 ----
-    receive_matched, pay_matched_total = match_payables(receive_rows, bank_rows)
+    receive_matched, pay_matched_total = match_payables(receive_rows, bank_rows, conn, company_id)
     total_received_inv = sum(float(r["amount"]) for r in receive_rows)
-    unpaid = [r for r in receive_rows if not r["matched"]]
+    unpaid = [{**r, "amount": r.get("remaining_amount", r["amount"])} for r in receive_rows if not r["matched"]]
     by_supplier: dict[str, dict[str, Any]] = {}
     for r in unpaid:
         try:
@@ -868,6 +796,9 @@ def _build_dashboard(conn: sqlite3.Connection, company_id: int = 1) -> dict[str,
         runway=dashboard["runway"], aging=dashboard["aging"], ar_top=top_list,
         payable=dashboard["payable"], fixed=fixed, this_month=this_month,
     )
+    from . import invoice_usage, performance
+    dashboard['invoice_usage'] = invoice_usage.analysis(conn, company_id)
+    dashboard['reconciliation'] = performance.reconciliation(conn, company_id, [*issue_rows, *receive_matched])
     return dashboard
 
 
@@ -958,7 +889,7 @@ def what_if_client(db_path: str, client_name: str, company_id: int = 1,
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        settings = load_settings(conn)
+        settings = load_settings(conn, company_id)
     finally:
         conn.close()
     rates = {k: dict(v) for k, v in settings["recovery_rates"].items()}
@@ -1010,3 +941,199 @@ def what_if_client(db_path: str, client_name: str, company_id: int = 1,
         "runway": runway,
         "dashboard": dashboard,
     }
+
+
+# ---------------------------------------------------------------------------
+# v1.1.1 项目盈亏（三口径并列：合同 / 发票 / 资金；全部本地确定性计算）
+# ---------------------------------------------------------------------------
+
+def _parse_date_or_none(value: Any) -> date | None:
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%d").date()
+    except (ValueError, TypeError):
+        return None
+
+
+def build_project_stats(db_path: str, company_id: int = 1,
+                        project_name: str | None = None) -> dict[str, Any]:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return _build_project_stats(conn, company_id, project_name)
+    finally:
+        conn.close()
+
+
+def _build_project_stats(conn: sqlite3.Connection, company_id: int = 1,
+                         project_name: str | None = None) -> dict[str, Any]:
+    """三口径项目盈亏（分组织=公司，分项目；v1.1.2 项目为中心+手工挂靠）：
+    - 合同口径：销售合同额 − 采购合同额（contracts 挂项目；已终止合同不计入，单列 terminated）
+    - 发票口径：已开票收入 − 已取得成本票（优先 project_id 手工/导入归属，旧 project 文本兜底）
+    - 资金口径：按银行流水行归属——①流水手工挂了项目 → 直接归该项目（金额=流水实际金额，
+      月份=流水日）；②未手工挂但匹配到发票 → 随发票的项目；③都没有 → 未挂项目。
+      手工归属优先，杜绝双重计数；比 v1.1.1 按发票额更真实（大额回款拆分也如实呈现）。
+    发票里出现但未登记的项目名同样纳入列表（project_id=None），不强制先登记。
+    project_name 传入时额外返回该项目的 monthly 月度序列（合同按签订月、发票按开票月、
+    资金按真实收/付款月）。
+    """
+    projects = [dict(r) for r in conn.execute(
+        "SELECT id, name, note FROM projects WHERE company_id=?", (company_id,)).fetchall()]
+    contracts = [dict(r) for r in conn.execute(
+        "SELECT id, direction, total_amount, status, project_id, sign_date"
+        " FROM contracts WHERE company_id=?", (company_id,)).fetchall()]
+    invoice_rows = [dict(r) for r in conn.execute(
+        "SELECT id, kind, inv_date, counterparty, amount, project, project_id FROM invoice_rows"
+        " WHERE company_id=? AND COALESCE(json_extract(detail_json,'$.status'),'') NOT LIKE '%作废%'", (company_id,)).fetchall()]
+    bank_rows = [dict(r) for r in conn.execute(
+        "SELECT id, txn_date, direction, amount, counterparty, project_id FROM bank_txns"
+        " WHERE company_id=?", (company_id,)).fetchall()]
+
+    name_by_id = {p["id"]: (p["name"] or "").strip() for p in projects}
+    buckets: dict[str, dict[str, Any]] = {}
+
+    def bucket(raw_name: str) -> dict[str, Any]:
+        key = (raw_name or "").strip()
+        if key not in buckets:
+            reg = next((p for p in projects if (p["name"] or "").strip() == key), None)
+            buckets[key] = {
+                "name": key,
+                "project_id": reg["id"] if reg else None,
+                "note": reg["note"] if reg else "",
+                "contract_sell": 0.0, "contract_buy": 0.0,
+                "contract_terminated": 0.0,
+                "sell_count": 0, "buy_count": 0,
+                "invoiced_issue": 0.0, "invoiced_receive": 0.0,
+                "cash_in": 0.0, "cash_out": 0.0,
+            }
+        return buckets[key]
+
+    def invoice_bucket_key(r: dict[str, Any]) -> str:
+        """发票行归属项目名：project_id 优先，project 文本兜底；空串=未挂项目。"""
+        pid = r.get("project_id")
+        if pid is not None and int(pid) in name_by_id:
+            return name_by_id[int(pid)]
+        return (r.get("project") or "").strip()
+
+    def bank_bucket_key(b: dict[str, Any], txn_project: dict[int, str]) -> str:
+        """流水行归属：手工 project_id 优先，其次随匹配到的发票，空串=未挂项目。"""
+        pid = b.get("project_id")
+        if pid is not None and int(pid) in name_by_id:
+            return name_by_id[int(pid)]
+        return txn_project.get(int(b["id"]), "")
+
+    # ---- 1) 合同口径 ----
+    for c in contracts:
+        pname = name_by_id.get(c.get("project_id"))
+        if not pname:
+            continue
+        amount = float(c.get("total_amount") or 0)
+        b = bucket(pname)
+        if c.get("status") == "terminated":
+            b["contract_terminated"] += amount
+            continue
+        if c["direction"] == "sell":
+            b["contract_sell"] += amount
+            b["sell_count"] += 1
+        else:
+            b["contract_buy"] += amount
+            b["buy_count"] += 1
+
+    from .performance import project_allocations
+    allocations = project_allocations(conn, company_id)
+    unassigned = {"invoiced_issue": 0.0, "invoiced_receive": 0.0, "cash_in": 0.0, "cash_out": 0.0}
+    invoice_distribution, bank_distribution = {}, {}
+    def distribute(row, kind):
+        pid = row.get('project_id')
+        explicit = name_by_id.get(pid) or (row.get('project') if kind == 'invoice' else '')
+        if explicit:
+            return [(explicit, float(row['amount']))]
+        links = allocations[kind].get(row['id'])
+        if links:
+            pairs = [(name_by_id.get(pid, '') if not isinstance(pid, str) else pid, amount) for pid, amount in links]
+            rest = round(float(row['amount']) - sum(a for _, a in pairs), 2)
+            if abs(rest) > .001: pairs.append(('', rest))
+            return pairs
+        return []
+    for r in invoice_rows:
+        pairs = distribute(r, 'invoice') or [(invoice_bucket_key(r), float(r['amount']))]
+        invoice_distribution[r['id']] = pairs
+        field = 'invoiced_issue' if r['kind'] == 'issue' else 'invoiced_receive'
+        for key, amount in pairs:
+            if key: bucket(key)[field] += amount
+            else: unassigned[field] += amount
+    alias_map = load_counterparty_aliases(conn, company_id)
+    bank_ok = [r for r in bank_rows if _parse_date_or_none(r.get('txn_date'))]
+    issue_rows = [r for r in invoice_rows if r['kind'] == 'issue' and _parse_date_or_none(r.get('inv_date'))]
+    receive_rows = [r for r in invoice_rows if r['kind'] == 'receive' and _parse_date_or_none(r.get('inv_date'))]
+    for group in (issue_rows, receive_rows, bank_ok): _apply_counterparty_alias(group, alias_map)
+    match_receivables(issue_rows, bank_ok, conn, company_id)
+    match_payables(receive_rows, bank_ok, conn, company_id)
+    txn_project = {}
+    for inv in issue_rows + receive_rows:
+        if inv.get('matched') and len(invoice_distribution.get(inv['id'], [])) == 1:
+            key = invoice_distribution[inv['id']][0][0]
+            if key:
+                for pay in inv.get('matched_payments', []): txn_project[pay['id']] = key
+    for r in bank_ok:
+        pairs = distribute(r, 'bank') or [(txn_project.get(r['id'], ''), float(r['amount']))]
+        bank_distribution[r['id']] = pairs
+        field = 'cash_in' if r['direction'] == 'in' else 'cash_out'
+        for key, amount in pairs:
+            if key: bucket(key)[field] += amount
+            else: unassigned[field] += amount
+    # ---- 汇总输出（毛利三口径 + 未挂项目汇总）----
+    items = list(buckets.values())
+    for b in items:
+        for k in ("contract_sell", "contract_buy", "contract_terminated",
+                  "invoiced_issue", "invoiced_receive", "cash_in", "cash_out"):
+            b[k] = round(b[k], 2)
+        b["gross_contract"] = round(b["contract_sell"] - b["contract_buy"], 2)
+        b["gross_invoice"] = round(b["invoiced_issue"] - b["invoiced_receive"], 2)
+        b["gross_cash"] = round(b["cash_in"] - b["cash_out"], 2)
+    items.sort(key=lambda b: (-(b["contract_sell"] + b["invoiced_issue"]), b["name"]))
+    unassigned = {k: round(v, 2) for k, v in unassigned.items()}
+
+    result: dict[str, Any] = {
+        "projects": items,
+        "unassigned": unassigned,
+        "has_contract": bool(contracts),
+        "has_project_invoice": bool(items),
+    }
+
+    # ---- 选中项目：月度序列（合同按签订月 / 发票按开票月 / 资金按真实收付款月）----
+    if project_name:
+        target = project_name.strip()
+        contract_m: dict[str, dict[str, float]] = defaultdict(lambda: {"sell": 0.0, "buy": 0.0})
+        for c in contracts:
+            if name_by_id.get(c.get("project_id"), "").strip() != target:
+                continue
+            if c.get("status") == "terminated":
+                continue
+            month = str(c.get("sign_date") or "")[:7]
+            if not month:
+                continue
+            key = "sell" if c["direction"] == "sell" else "buy"
+            contract_m[month][key] += float(c.get("total_amount") or 0)
+        inv_m: dict[str, dict[str, float]] = defaultdict(lambda: {"issue": 0.0, "receive": 0.0})
+        for r in invoice_rows:
+            month = str(r.get('inv_date') or '')[:7]
+            if month:
+                inv_m[month]['issue' if r['kind'] == 'issue' else 'receive'] += sum(amount for key, amount in invoice_distribution.get(r['id'], []) if key == target)
+        cash_m: dict[str, dict[str, float]] = defaultdict(lambda: {"in": 0.0, "out": 0.0})
+        for b in bank_ok:
+            month = str(b.get('txn_date') or '')[:7]
+            if month:
+                cash_m[month]['in' if b['direction'] == 'in' else 'out'] += sum(amount for key, amount in bank_distribution.get(b['id'], []) if key == target)
+
+        months = sorted({m for m in (set(contract_m) | set(inv_m) | set(cash_m)) if m})
+        result["monthly"] = [
+            {"month": m,
+             "contract_sell": round(contract_m[m]["sell"], 2),
+             "contract_buy": round(contract_m[m]["buy"], 2),
+             "invoiced_issue": round(inv_m[m]["issue"], 2),
+             "invoiced_receive": round(inv_m[m]["receive"], 2),
+             "cash_in": round(cash_m[m]["in"], 2),
+             "cash_out": round(cash_m[m]["out"], 2)}
+            for m in months
+        ]
+    return result

@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(r"D:\python\首席执行官")
+ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 # AI 测试强制走规则模式：避免用真实 Key 打公网（不确定、慢、可能超时）
@@ -46,6 +46,7 @@ from openpyxl import Workbook
 
 from backend import config
 from backend.api_server import app, init_db
+from backend.config import APP_VERSION
 
 DB = str(config.get_db_path())
 init_db()
@@ -121,7 +122,8 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 # ---- 2) 基础端点 ----
 status, health = call("GET", "/api/health")
-check("health", health.get("service") == "ceo-assistant" and health.get("version") == "1.0.9", str(health)[:80])
+check("health", health.get("service") == "ceo-assistant" and health.get("version") == APP_VERSION,
+      f"{str(health)[:60]}（期望 {APP_VERSION}）")
 
 # ---- v1.0.3 前置：给默认公司配置 全称+税号（导入前置校验要求）----
 SELF_NAME, SELF_TAX = "冒烟测试有限公司", "91110108MA01TEST0X"
@@ -383,6 +385,159 @@ status, lb6 = call("GET", f"/api/ledger/bank?company_id={cid2}")
 check("删除公司级联", lb6["total"] == 0)
 status, lb7 = call("GET", f"/api/ledger/bank?company_id={default_cid}")
 check("删除后公司1完好", lb7["total"] == 2)
+
+# ---- 9) v1.1.1 合同项目：projects / contracts / project-stats（合同+发票+资金三合一）----
+status, pj = call("POST", "/api/projects", {"name": "A项目", "note": "测试项目", "company_id": default_cid})
+check("项目新增", pj["success"] and pj["project"]["name"] == "A项目", str(pj)[:80])
+pid_a = pj["project"]["id"]
+status, pj_dup = call("POST", "/api/projects", {"name": "A项目", "company_id": default_cid})
+check("项目重名拦截", pj_dup.get("success") is False, str(pj_dup)[:60])
+status, ct1 = call("POST", "/api/contracts", {
+    "name": "A项目销售合同", "contract_no": "HT-001", "direction": "sell",
+    "counterparty": "客户甲", "total_amount": 500000, "sign_date": today_d.isoformat(),
+    "project_id": pid_a, "company_id": default_cid})
+check("合同新增(销售挂项目)", ct1["success"] and ct1["contract"]["project_id"] == pid_a, str(ct1)[:100])
+cid_ct1 = ct1["contract"]["id"]
+status, ct2 = call("POST", "/api/contracts", {
+    "name": "A项目采购合同", "direction": "buy", "counterparty": "供应商乙",
+    "total_amount": 200000, "project_id": pid_a, "company_id": default_cid})
+check("合同新增(采购)", ct2["success"])
+status, bad = call("POST", "/api/contracts",
+                   {"name": "坏方向", "direction": "x", "total_amount": 1, "company_id": default_cid})
+check("合同方向校验", bad.get("success") is False)
+status, bad2 = call("POST", "/api/contracts", {"name": "坏金额", "total_amount": "abc", "company_id": default_cid})
+check("合同金额校验", bad2.get("success") is False)
+status, cl = call("GET", f"/api/contracts?company_id={default_cid}")
+check("合同列表", cl["success"] and cl["total"] == 2, f"total={cl.get('total')}")
+status, clf = call("GET", f"/api/contracts?company_id={default_cid}&direction=buy")
+check("合同筛选方向", clf["total"] == 1 and clf["contracts"][0]["name"] == "A项目采购合同")
+status, clk = call("GET", f"/api/contracts?company_id={default_cid}&keyword=%E9%94%80%E5%94%AE")  # 销售
+check("合同筛选关键词", clk["total"] == 1)
+status, st = call("POST", f"/api/contracts/{cid_ct1}/status", {"status": "done", "company_id": default_cid})
+check("合同状态变更", st["success"])
+status, stb = call("POST", f"/api/contracts/{cid_ct1}/status", {"status": "bad", "company_id": default_cid})
+check("合同状态校验", stb.get("success") is False)
+# 三口径统计（此时公司1无发票数据 → 只有合同口径；资金/发票口径由 test_e2e 覆盖）
+status, ps = call("GET", f"/api/project-stats?company_id={default_cid}")
+row_a = next((x for x in ps["stats"]["projects"] if x["name"] == "A项目"), None)
+check("项目统计-合同口径", row_a is not None and row_a["contract_sell"] == 500000
+      and row_a["contract_buy"] == 200000 and row_a["gross_contract"] == 300000, str(row_a)[:120])
+status, psa = call("GET", f"/api/project-stats?company_id={default_cid}&project=A%E9%A1%B9%E7%9B%AE")
+check("项目统计-月度序列", bool(psa["stats"]["monthly"])
+      and psa["stats"]["monthly"][0]["contract_sell"] == 500000, str(psa["stats"]["monthly"])[:100])
+status, pjd = call("DELETE", f"/api/projects/{pid_a}")
+check("项目删除", pjd["success"])
+status, cl2 = call("GET", f"/api/contracts?company_id={default_cid}&project_id=none")
+check("删除项目→合同未挂", cl2["total"] == 2, f"未挂合同数={cl2.get('total')}")
+status, ps2 = call("GET", f"/api/project-stats?company_id={default_cid}")
+check("删除项目→统计清空", not ps2["stats"]["projects"])
+status, _ = call("DELETE", f"/api/contracts/{cid_ct1}")
+status, cl3 = call("GET", f"/api/contracts?company_id={default_cid}")
+check("合同删除", cl3["total"] == 1)
+
+# v1.1.1 公司级联包含合同/项目
+status, c3 = call("POST", "/api/companies", {"name": "级联测试公司"})
+cid3 = c3["company"]["id"]
+status, pj3 = call("POST", "/api/projects", {"name": "三公司项目", "company_id": cid3})
+status, ct3 = call("POST", "/api/contracts", {
+    "name": "三公司合同", "total_amount": 1000,
+    "project_id": pj3["project"]["id"], "company_id": cid3})
+check("级联前置-公司3有合同", ct3["success"])
+status, _ = call("DELETE", f"/api/companies/{cid3}")
+status, pj3_list = call("GET", f"/api/projects?company_id={cid3}")
+status, ct3_list = call("GET", f"/api/contracts?company_id={cid3}")
+check("公司级联-合同项目", pj3_list["projects"] == [] and ct3_list["total"] == 0)
+
+# ---- 10) v1.1.2 合同导入 / 挂项目 / 引擎配置按公司 ----
+_wb_ct = _WB()
+_ws_ct = _wb_ct.active
+_ws_ct.append(["合同名称", "合同编号", "方向", "对方单位", "合同金额", "签订日期", "项目名称"])
+_ws_ct.append(["服务外包合同", "CT-001", "销售", "客户甲", 300000, "2026-05-10", "导入项目X"])
+_ws_ct.append(["设备采购合同", "CT-002", "采购", "供应商丙", 150000, "2026-05-12", ""])
+_ct_path = TMP / "合同清单.xlsx"
+_wb_ct.save(_ct_path)
+boundary3 = "----ceoB3"
+with open(_ct_path, "rb") as fh:
+    ct_bytes = fh.read()
+body3 = (
+    f"--{boundary3}\r\nContent-Disposition: form-data; name=\"company_id\"\r\n\r\n{default_cid}\r\n"
+    f"--{boundary3}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"合同清单.xlsx\"\r\n"
+    f"Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
+).encode() + ct_bytes + f"\r\n--{boundary3}--\r\n".encode()
+req_ct = urllib.request.Request(
+    BASE + "/api/import/contract",
+    data=body3, headers={"Content-Type": f"multipart/form-data; boundary={boundary3}"}, method="POST")
+with urllib.request.urlopen(req_ct, timeout=10) as r:
+    resp_ct = json.loads(r.read().decode())
+check("合同清单导入", resp_ct["success"] and resp_ct["summary"]["inserted"] == 2
+      and resp_ct["summary"]["auto_projects"] == 1, str(resp_ct.get("summary", resp_ct))[:120])
+req_ct2 = urllib.request.Request(
+    BASE + "/api/import/contract",
+    data=body3, headers={"Content-Type": f"multipart/form-data; boundary={boundary3}"}, method="POST")
+with urllib.request.urlopen(req_ct2, timeout=10) as r:
+    resp_ct2 = json.loads(r.read().decode())
+check("合同清单重复导入=更新", resp_ct2["summary"]["updated"] == 2 and resp_ct2["summary"]["inserted"] == 0)
+status, pj_list2 = call("GET", f"/api/projects?company_id={default_cid}")
+check("合同导入自动建项目", any(p["name"] == "导入项目X" for p in pj_list2["projects"]))
+pid_x = next(p["id"] for p in pj_list2["projects"] if p["name"] == "导入项目X")
+req_tpl = urllib.request.urlopen(BASE + "/api/import/contract-template", timeout=10)
+tpl_head = req_tpl.headers.get("Content-Type", "")
+check("合同模板下载", req_tpl.status == 200 and "spreadsheetml" in tpl_head, tpl_head)
+
+# 手工挂项目：银行流水行挂到 导入项目X → 资金口径变动；清空挂靠还原
+status, lb_rows = call("GET", f"/api/ledger/bank?company_id={default_cid}")
+_bank_id = lb_rows["rows"][0]["id"]
+_bank_amt = lb_rows["rows"][0]["amount"]
+_bank_dir = lb_rows["rows"][0]["direction"]
+status, _ = call("POST", "/api/ledger/bank/update-project",
+                 {"id": _bank_id, "project_id": pid_x, "company_id": default_cid})
+status, ps3 = call("GET", f"/api/project-stats?company_id={default_cid}")
+_px = next((x for x in ps3["stats"]["projects"] if x["name"] == "导入项目X"), None)
+_field = "cash_in" if _bank_dir == "in" else "cash_out"
+check("流水手工挂项目", _px is not None and abs(_px[_field] - _bank_amt) < 0.01,
+      f"导入项目X {_field}={_px and _px[_field]}")
+status, _ = call("POST", "/api/ledger/bank/update-project",
+                 {"id": _bank_id, "project_id": None, "company_id": default_cid})
+status, ps4 = call("GET", f"/api/project-stats?company_id={default_cid}")
+_px2 = next((x for x in ps4["stats"]["projects"] if x["name"] == "导入项目X"), None)
+check("清空挂靠还原", _px2 is not None and abs(_px2[_field]) < 0.01)
+# 发票行挂项目（company1 发票此前已被 clear；重新导入再挂）
+_inv_row_id = _imp.import_invoice_file(Path(DB), TMP / "开具.xlsx", "issue")
+_conn_sm = __import__("sqlite3").connect(DB)
+_inv_id = _conn_sm.execute("SELECT id FROM invoice_rows WHERE company_id=1 LIMIT 1").fetchone()[0]
+_conn_sm.close()
+status, _ = call("POST", "/api/ledger/invoice/update-project",
+                 {"id": _inv_id, "project_id": pid_x, "company_id": default_cid})
+status, ps5 = call("GET", f"/api/project-stats?company_id={default_cid}")
+_px3 = next((x for x in ps5["stats"]["projects"] if x["name"] == "导入项目X"), None)
+check("发票手工挂项目", _px3 is not None and abs(_px3["invoiced_issue"] - 300000) < 0.01,
+      f"导入项目X invoiced_issue={_px3 and _px3['invoiced_issue']}")
+# update-project 项目归属校验：不存在的项目 → 400
+status, badp = call("POST", "/api/ledger/invoice/update-project",
+                    {"id": _inv_id, "project_id": 99999, "company_id": default_cid})
+check("挂项目-项目不存在拦截", status == 400 and badp.get("success") is False)
+
+# 引擎经营参数按公司隔离：公司1 改 3.0，新公司读旧全局值（1.5），互不影响
+status, _ = call("POST", "/api/config/engine", {"safety_months": 3.0, "company_id": default_cid})
+status, eng1 = call("GET", f"/api/config/engine?company_id={default_cid}")
+check("引擎配置公司1", abs(eng1["safety_months"] - 3.0) < 1e-9, f"safety={eng1['safety_months']}")
+status, c4 = call("POST", "/api/companies", {"name": "引擎隔离公司"})
+cid4 = c4["company"]["id"]
+status, eng4 = call("GET", f"/api/config/engine?company_id={cid4}")
+check("引擎配置公司间回退隔离", abs(eng4["safety_months"] - 3.0) > 1e-9,
+      f"公司4 读到 {eng4['safety_months']}（默认/旧全局，绝不是公司1的 3.0）")
+status, _ = call("POST", "/api/config/engine", {"safety_months": 2.0, "company_id": cid4})
+status, eng4b = call("GET", f"/api/config/engine?company_id={cid4}")
+status, eng1b = call("GET", f"/api/config/engine?company_id={default_cid}")
+check("引擎配置按公司隔离", abs(eng4b["safety_months"] - 2.0) < 1e-9
+      and abs(eng1b["safety_months"] - 3.0) < 1e-9)
+status, _ = call("DELETE", f"/api/companies/{cid4}")
+
+# 合同清空
+status, cleared_ct = call("POST", "/api/import/clear",
+                          {"kind": "contract", "company_id": default_cid})
+status, cl4 = call("GET", f"/api/contracts?company_id={default_cid}")
+check("清空合同台账", cleared_ct["success"] and cl4["total"] == 0, f"剩 {cl4.get('total')} 份")
 
 # ---- 8b) AI 配置保存（假 Key，不联网调用）----
 status, saved = call("POST", "/api/config/ai", {"provider": "agnes", "model": "agnes-chat-latest"})
