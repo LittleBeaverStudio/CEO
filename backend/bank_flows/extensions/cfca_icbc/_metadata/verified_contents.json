@@ -1,0 +1,24 @@
+[
+  {
+    "description": "treehash per file",
+    "signed_content": {
+      "payload": "eyJpdGVtX2lkIjoibGRlb2FjYWlmbGdsbGtwYXBwaWZiZGNpbWNrbGNmZWMiLCJpdGVtX3ZlcnNpb24iOiIzLjMuMC4xIiwicHJvdG9jb2xfdmVyc2lvbiI6MSwiY29udGVudF9oYXNoZXMiOlt7ImZvcm1hdCI6InRyZWVoYXNoIiwiZGlnZXN0Ijoic2hhMjU2IiwiYmxvY2tfc2l6ZSI6NDA5NiwiaGFzaF9ibG9ja19zaXplIjo0MDk2LCJmaWxlcyI6W3sicGF0aCI6ImNvbnRlbnQuanMiLCJyb290X2hhc2giOiJETUwxUzdSeWpxRVBMa0VROFJXRjd1RW5tUHc0WHFSYllYS0tDY0M3V2g4In0seyJwYXRoIjoiZXZlbnRQYWdlLmpzIiwicm9vdF9oYXNoIjoiUEZYc3VIUWxrOVE2WEdUdWRQZDJHd3QtRlFFV0hJU1BnODdDb0ZJTFRGdyJ9LHsicGF0aCI6Imljb24tMTI4LnBuZyIsInJvb3RfaGFzaCI6Ik5wcHJaVmk4clhiMDkzeTF4NUdYc2xzblhHb09qMk9rX0ZHUUlZUzNoaGMifSx7InBhdGgiOiJpY29uLTE2LnBuZyIsInJvb3RfaGFzaCI6ImYxR19Oa1V0VmV2TmZBd0ZINWFneU9GYWQ1amt0dWJLendfQnZ5b3JiYzgifSx7InBhdGgiOiJpY29uLTQ4LnBuZyIsInJvb3RfaGFzaCI6IkhMVnhDdEktb0NkcHJhMjJTYXdZNFB2ZVc5X1JyVGw3RXlLUXdGcC1LbE0ifSx7InBhdGgiOiJtYW5pZmVzdC5qc29uIiwicm9vdF9oYXNoIjoiVXdGQUMyWmtUZTlJS0RtOXhqQUtKUEdYdVNTUkVLNUowVkdRMXBMUGYwZyJ9XX1dfQ",
+      "signatures": [
+        {
+          "header": {
+            "kid": "publisher"
+          },
+          "protected": "eyJhbGciOiJSUzI1NiJ9",
+          "signature": "PpQI8RGcoMKZYZxi_Zu6Oz_W6kzo3N8q42LmZdg6TulWBT85VCVeFTOtt6IhGYW_Mdb7jRBNoOQ8VzLuP7LRTlzpK6ugORLrn715H-_3Vk6KpqNqq4q0ywoNjixzRVvzgIaWoFJ3fuEKnL1Dxo7XJ3WsVkqeCGKrnkMVWjudNYkH7yp5PKwDVgkthLpa7E90oan21PcU1rQiv3I1VVcTYel8Q2MxPMXLEHNrciAQ3ggfMHRLnzy-7N3bq00HF052gwydb5CnKHv9BjmRWqCVbCtsVX8nCausrmcEMc3xq3mxleWPgcyK-NGWiSEdjW3fEcfAClrps633--tBL7ethA"
+        },
+        {
+          "header": {
+            "kid": "webstore"
+          },
+          "protected": "eyJhbGciOiJSUzI1NiJ9",
+          "signature": "KqykXQ-4O7WHM_pahMNz0QJErmWMGPw4NUjc_Yf5BWRTxDTAb0hCATUUty-_XFZJYyGTVEAiaX63ij6zRcWL5GFIfGfxA0OTdMOzv7oLMy4MTBdDZ5P63S-_eKtQrW3I7BtU1G3CapSfoaK4LiqOSVdDgE9CdmcPjbfIfabtrr9gekA02meQSxPFQ7whIQrZTI8O7xvbSG5ez7qfnwRk10Hvi4g4jCG9ozxY0XLdcHANm96fpv9EokVLZReF2m-YclYkJM0jy5AoqDRoDbkLnGErnR1ebP1-WafZbCZI5oyEOtuIJ7tAvmM1xIPKRBNvXZweVXdPeP9UOLH5PNKHEw"
+        }
+      ]
+    }
+  }
+]

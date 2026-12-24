@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -24,13 +25,13 @@ import sqlite3
 import threading
 import time
 from collections import defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from flask import Flask, jsonify, make_response, request, send_from_directory
+from flask import Flask, jsonify, make_response, request, send_file, send_from_directory
 from werkzeug.utils import secure_filename
 
 from backend import ai_layer, analytics, briefing, document_storage, engine, importer, business_data, tax_filing
@@ -228,8 +229,9 @@ def init_db() -> None:
             except sqlite3.IntegrityError:
                 logger.warning("建唯一索引失败（历史数据存在重复 unique_key），去重仍由应用层保证")
         business_data.init_schema(conn)
-        # v1.2.4 税务申报表（吸纳自小河狸发票助手）
+        # v1.2.4 税务申报表（吸纳自小河狸发票助手）；v1.4.6 对齐 2.7.1：台账化（申报表种类 + 表单）
         tax_filing.ensure_schema(conn)
+        tax_filing.rebuild_declarations(conn)
         if not conn.execute("SELECT 1 FROM settings WHERE key='batch_attribution_v120'").fetchone():
             from .batch_maintenance import backfill_document_batches
             backfill_document_batches(conn)
@@ -258,6 +260,12 @@ def init_db() -> None:
             logger.exception("原件目录归类失败，文件保持原样")
     finally:
         conn.close()
+    # v1.4.6：原文留存去重（一次性、幂等）与申报表台账刷新；失败不阻塞启动
+    try:
+        tax_filing.dedup_tax_filings(DB_PATH)
+        tax_filing.sync_declarations(DB_PATH)
+    except Exception:
+        logger.exception("申报表台账初始化失败")
 
 
 def _rebuild_legacy_invoices_once():
@@ -1856,7 +1864,14 @@ def api_analytics_contract():
 @app.route("/api/tax-filings")
 def api_tax_filings():
     limit = request.args.get("limit", type=int) or 200
-    return jsonify({"success": True, "data": tax_filing.list_filings(DB_PATH, company_id_from(), limit)})
+    return jsonify({"success": True, "data": tax_filing.list_filings(
+        DB_PATH, company_id_from(), limit,
+        family=(request.args.get("family") or "").strip(),
+        form_code=(request.args.get("form_code") or "").strip(),
+        q=(request.args.get("q") or "").strip(),
+        date_from=(request.args.get("date_from") or "").strip(),
+        date_to=(request.args.get("date_to") or "").strip(),
+    )})
 
 
 @app.route("/api/tax-filings/summary")
@@ -1870,12 +1885,93 @@ def api_tax_filings_dashboard():
     return jsonify({"success": True, "data": tax_filing.dashboard(DB_PATH, company_id_from())})
 
 
+@app.route("/api/tax-filings/catalog")
+def api_tax_filings_catalog():
+    """内置官方申报表目录：申报表种类 → 官方表单清单（前端下拉用，不依赖已导入数据）。"""
+    return jsonify({"success": True, "data": tax_filing.catalog_payload()})
+
+
+@app.route("/api/tax-filings/declarations")
+def api_tax_filings_declarations():
+    """申报表台账列表（2.7.1）：一行 = 一张完整申报表（公司 + 属期 + 申报表种类），其下挂全部表单。
+
+    归档库选「全部表单」时只显示这些合并行；点「数据」/「原件」都给出整张申报表。
+    """
+    limit = request.args.get("limit", type=int) or 500
+    return jsonify({"success": True, "data": tax_filing.list_declarations(
+        DB_PATH, company_id_from(), limit,
+        family=(request.args.get("family") or "").strip(),
+        q=(request.args.get("q") or "").strip(),
+        date_from=(request.args.get("date_from") or "").strip(),
+        date_to=(request.args.get("date_to") or "").strip(),
+    )})
+
+
+@app.route("/api/tax-filings/declarations/<int:declaration_id>", methods=["DELETE"])
+def api_tax_filing_declaration_delete(declaration_id: int):
+    """删除整张申报表（含其下全部表单记录）；归档原件保留在磁盘。"""
+    deleted = tax_filing.delete_declaration(DB_PATH, declaration_id, company_id_from())
+    if deleted is None:
+        return jsonify({"success": False, "error": "未找到该申报表"}), 404
+    return jsonify({"success": True, "data": {"deleted_forms": deleted}})
+
+
+def _tax_declaration_args() -> tuple[int | None, list[int]]:
+    raw = (request.args.get("declaration_id") or "").strip()
+    declaration_id = int(raw) if raw.isdigit() else None
+    return declaration_id, tax_filing._parse_ids(request.args.get("ids"))
+
+
+@app.route("/api/tax-filings/merged-form")
+def api_tax_filing_merged_form():
+    """一张申报表（主表 + 多张附表）合并还原为一个连续页面流。"""
+    declaration_id, ids = _tax_declaration_args()
+    if declaration_id is None and not ids:
+        return jsonify({"success": False, "error": "未指定要合并查看的申报表"}), 400
+    if len(ids) > 40:
+        return jsonify({"success": False, "error": "一次最多合并查看 40 张表单"}), 400
+    data = tax_filing.merged_form(DB_PATH, company_id_from(), declaration_id, ids)
+    if not data:
+        return jsonify({"success": False, "error": "未找到要合并查看的申报表"}), 404
+    return jsonify({"success": True, "data": data})
+
+
+@app.route("/api/tax-filings/merged-file")
+def api_tax_filing_merged_file():
+    """合并原件 PDF：把一张申报表（主表 + 附表）的各表单页按顺序拼成一个 PDF 返回。"""
+    declaration_id, ids = _tax_declaration_args()
+    if declaration_id is None and not ids:
+        return jsonify({"success": False, "error": "未指定要合并的申报表"}), 400
+    if len(ids) > 40:
+        return jsonify({"success": False, "error": "一次最多合并 40 张表单"}), 400
+    try:
+        result = tax_filing.merged_file(DB_PATH, company_id_from(), declaration_id, ids)
+    except RuntimeError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 503
+    if not result:
+        return jsonify({"success": False, "error": "没有可合并的归档原件"}), 404
+    data, filename = result
+    return send_file(io.BytesIO(data), mimetype="application/pdf", download_name=filename)
+
+
 @app.route("/api/tax-filings/<int:filing_id>")
 def api_tax_filing_detail(filing_id: int):
     data = tax_filing.filing_detail(DB_PATH, filing_id, company_id_from())
     if not data:
         return jsonify({"success": False, "error": "申报表不存在"}), 404
     return jsonify({"success": True, "data": data})
+
+
+@app.route("/api/tax-filings/<int:filing_id>/file")
+def api_tax_filing_file(filing_id: int):
+    """浏览器内预览单张表单原件 PDF（整档 PDF 里只含该表单的页，不展示同档其他表单）。"""
+    result = tax_filing.single_form_file(DB_PATH, filing_id, company_id_from())
+    if not result:
+        return jsonify({"success": False, "error": "未找到归档原件或未定位到该表单页"}), 404
+    source, filename = result
+    if isinstance(source, Path):
+        return send_file(str(source), mimetype="application/pdf")
+    return send_file(source, mimetype="application/pdf", download_name=filename)
 
 
 @app.route("/api/tax-filings/<int:filing_id>", methods=["DELETE"])
@@ -1922,6 +2018,7 @@ ETAX_ITEMS = {
     "invoice_in": "发票明细·取得",
     "usage": "认证发票（用途确认）",
     "filing": "纳税申报表",
+    "finreport": "财务报表（季报/年报）",
     "originals": "电子发票原件 PDF/OFD/XML",
 }
 
@@ -2132,7 +2229,7 @@ def _ingest_etax_result(company_id: int, result: dict) -> dict:
     """把采集产物喂给现有导入链路：发票明细 / 用途确认 / 申报表归档 / 电子原件。"""
     from . import invoice_fields as fields, invoice_usage
 
-    stats = {"invoices": [], "usage": [], "filings": [], "originals": 0, "attached": 0,
+    stats = {"invoices": [], "usage": [], "filings": [], "finreports": [], "originals": 0, "attached": 0,
              "errors": [], "warnings": []}
     pieces: list[str] = []
     file_count = 0
@@ -2204,6 +2301,16 @@ def _ingest_etax_result(company_id: int, result: dict) -> dict:
                         "period": parsed.get("period_key", ""),
                         "forms": len(parsed.get("forms") or []),
                         "due": parsed.get("due_total"),
+                        "checks": parsed.get("check_summary") or {},
+                    })
+                elif key == "finreport" and suffix == ".pdf":
+                    # v1.4.6：财务报表（季报/年报）与申报表走同一条解析入库链路
+                    parsed = tax_filing.parse_and_store(
+                        DB_PATH, p, company_id, original_name=p.name, home=get_app_home())
+                    stats["finreports"].append({
+                        "file": p.name,
+                        "period": parsed.get("period_key", ""),
+                        "forms": len(parsed.get("forms") or []),
                         "checks": parsed.get("check_summary") or {},
                     })
             except Exception as exc:
@@ -2278,6 +2385,10 @@ def _ingest_etax_result(company_id: int, result: dict) -> dict:
         fails = sum(int(c.get("fail") or 0) for c in checks)
         pieces.append(f"申报表 {len(stats['filings'])} 份已解析（属期 {periods or '—'}，"
                       f"应补退合计 {due:,.2f} 元" + (f"，勾稽异常 {fails} 项" if fails else "，勾稽通过") + "）")
+    if stats["finreports"]:
+        periods = "、".join(sorted({x.get("period") or "" for x in stats["finreports"] if x.get("period")}))
+        forms = sum(int(x.get("forms") or 0) for x in stats["finreports"])
+        pieces.append(f"财务报表 {len(stats['finreports'])} 份（{forms} 张表单，属期 {periods or '—'}）")
     if stats["originals"]:
         pieces.append(f"电子原件 {stats['originals']} 个，自动关联 {stats['attached']} 张发票")
     elif stats["attached"]:
@@ -2501,6 +2612,395 @@ def api_etax_ingest():
         stats = _ingest_etax_result(company_id, result)
         _etax_remember(job_id, stats["summary"], complete=not stats["errors"])
     return jsonify({"success": True, "data": stats})
+
+
+# ---------------------------------------------------------------------------
+# 网银同步（v1.4.6 自「小河狸资金助手 1.8.7」移植）
+# 架构与电子税务局同步一致：采集跑在独立子进程（Playwright 驱动网银浏览器），
+# 主进程只负责起任务、读状态文件、把下载文件自动入账（流水 → bank_txns，回单 → documents）。
+# ---------------------------------------------------------------------------
+
+_BANK: dict[str, Any] = {}
+
+
+def _bank_modules() -> dict[str, Any]:
+    """懒加载网银同步模块：缺 playwright 时只有本功能不可用，不拖垮主界面。"""
+    if not _BANK:
+        try:
+            from . import bank_job, bank_parsers, bank_sync, bank_sync_import
+            from .bank_flows import browser as bank_browser
+            from .bank_sync_boc import CHINA_TIME, validate_period
+
+            _BANK.update(job=bank_job, parsers=bank_parsers, sync=bank_sync,
+                         importer=bank_sync_import, browser=bank_browser,
+                         china_time=CHINA_TIME, validate_period=validate_period, error="")
+        except Exception as exc:  # pragma: no cover - 打包缺依赖时的兜底
+            logger.exception("网银同步模块不可用")
+            _BANK.update(error=str(exc))
+    return _BANK
+
+
+@contextmanager
+def _bank_conn():
+    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _bank_account_key(company_id: int, account_no: str) -> str:
+    """凭据/流程的账户标识：CEO 的账户没有整数 id，用 公司 + 完整账号 归一。"""
+    mods = _bank_modules()
+    parsers = mods.get("parsers")
+    clean = parsers.statement_account_no(account_no or "") if parsers else ""
+    return f"{company_id}:{clean or (account_no or '').strip()}"
+
+
+def _bank_account_row(conn, company_id: int, account_no: str):
+    if not account_no:
+        return None
+    return conn.execute(
+        "SELECT account_no FROM bank_accounts WHERE company_id=? AND account_no=? "
+        "UNION SELECT account_no FROM bank_txns WHERE company_id=? AND account_no=? LIMIT 1",
+        (company_id, account_no, company_id, account_no),
+    ).fetchone()
+
+
+@app.route("/api/bank-sync", methods=["GET", "POST", "DELETE"])
+def bank_sync_session():
+    """网银同步（v1.4.6 移植自资金助手 1.8.7）：子进程 + 文件协议，主进程自动入账。"""
+    if not is_local_request():
+        return jsonify({"success": False, "error": "local access only"}), 403
+    if request.method != "GET" and request.headers.get("Sec-Fetch-Site") not in {None, "same-origin"}:
+        return jsonify({"success": False, "error": "请在首席执行官页面操作网银同步"}), 403
+    mods = _bank_modules()
+    if mods.get("error"):
+        return jsonify({"success": False, "error": "网银同步模块未加载：" + mods["error"]}), 503
+    bank_job = mods["job"]
+    bank_sync = mods["sync"]
+    bank_parsers = mods["parsers"]
+    bank_sync_import = mods["importer"]
+    bank_browser = mods["browser"]
+
+    payload = request.get_json(silent=True) or {}
+    action = payload.get("action")
+    if request.method == "POST" and action == "browser_status":
+        try:
+            exe, kind = bank_browser.find_browser(
+                str(payload.get("browser") or "").strip(), str(payload.get("browser_path") or "").strip())
+            return jsonify({"success": True, "data": {
+                "found": True, "kind": kind, "path": str(exe), "name": exe.name}})
+        except bank_browser.BrowserError as exc:
+            return jsonify({"success": True, "data": {"found": False, "error": str(exc)}})
+
+    job_id = None
+    just_started = False
+    if request.method == "POST" and action in {"start", "save_credentials", "forget_credentials",
+                                               "workflow_status", "credential_status"}:
+        incremental = action == "start" and payload.get("incremental") is True
+        sync_dates = None
+        if action == "start" and not incremental and ("start_date" in payload or "end_date" in payload):
+            try:
+                sync_dates = (date.fromisoformat(str(payload.get("start_date") or "").strip()),
+                              date.fromisoformat(str(payload.get("end_date") or "").strip()))
+                if not sync_dates[0] <= sync_dates[1] <= datetime.now(mods["china_time"]).date():
+                    raise ValueError
+            except ValueError:
+                return jsonify({"success": False, "error": "请选择完整的查询起止日期，结束日期不能晚于今天"}), 400
+        manual = bool(sync_dates) or payload.get("manual") is True or incremental
+        period = None
+        try:
+            company_id = int(payload.get("company_id") or 0)
+            account_no = str(payload.get("account_id") or payload.get("account_no") or "").strip()
+            url = bank_sync.portal_url(str(payload.get("bank") or "").strip(), str(payload.get("url") or "").strip())
+            days = int(payload.get("days", 7))
+            if not 1 <= days <= 90:
+                raise ValueError("invalid period")
+        except (ValueError, TypeError):
+            return jsonify({"success": False, "error": "请选择账户、银行并填写有效的 HTTPS 网银地址"}), 400
+        with _bank_conn() as conn:
+            account = _bank_account_row(conn, company_id, account_no)
+            max_txn = conn.execute(
+                "SELECT MAX(txn_date) AS mx FROM bank_txns WHERE company_id=? AND account_no=?",
+                (company_id, account_no)).fetchone()
+        if not account:
+            return jsonify({"success": False, "error": "请先选择本次同步的收款或付款账户"}), 400
+        account_key = _bank_account_key(company_id, account_no)
+        if incremental:
+            today = datetime.now(mods["china_time"]).date()
+            cursor = max((v for v in ((max_txn["mx"] if max_txn else "") or "",) if v), default="")
+            sync_dates = bank_sync.incremental_sync_dates(cursor, today, fallback_days=days)
+            manual = True
+        bank_code = next((code for code, target in bank_sync.PORTALS.items() if target == url), "other")
+        browser_choice = str(payload.get("browser") or "").strip().lower() if bank_code == "other" else ""
+        browser_path = str(payload.get("browser_path") or "").strip() if browser_choice == "custom" else ""
+        if action == "start" and bank_code == "other":
+            try:
+                bank_browser.find_browser(browser_choice, browser_path)
+            except bank_browser.BrowserError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 400
+        if action == "start" and bank_code != "other" and not sync_dates:
+            return jsonify({"success": False, "error": "内置银行按日期同步，请先选择查询起止日期"}), 400
+        if action == "start" and url == bank_sync.PORTALS["boc"] and (sync_dates or not manual):
+            today = datetime.now(mods["china_time"]).date()
+            try:
+                raw_start = str(payload.get("start_date") or "").strip()
+                raw_end = str(payload.get("end_date") or "").strip()
+                if not incremental and bool(raw_start) != bool(raw_end):
+                    raise ValueError("请选择完整的起止日期")
+                period = sync_dates or (today - timedelta(days=days - 1), today)
+            except ValueError:
+                return jsonify({"success": False, "error": "请选择有效的中国银行查询起止日期"}), 400
+            try:
+                mods["validate_period"](*period, today)
+            except ValueError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 400
+        if sync_dates and not bank_parsers.statement_account_no(account_no):
+            return jsonify({"success": False, "error": "请先在首席执行官填写目标账户的完整银行账号"}), 400
+        if action in {"start", "workflow_status"}:
+            last_job = bank_job.latest_job_id()
+            if last_job:
+                try:
+                    bank_sync_import.reconcile(last_job, _bank_conn)
+                except Exception:
+                    logger.exception("网银同步入账回执刷新失败")
+        workflow_id = ""
+        rule_key = bank_sync_import.workflow_key(company_id, account_key, url)
+        with _bank_conn() as conn:
+            candidates = bank_sync_import.load_workflows(conn, rule_key)
+        workflow_id, candidate = bank_sync_import.best_workflow(candidates)
+        if action == "workflow_status":
+            return jsonify({"success": True, "data": {"count": len(candidates),
+                                                       "steps": len(candidate.get("rule", {}).get("steps", []))}})
+        if action != "start":
+            if url not in bank_sync.PORTALS.values():
+                return jsonify({"success": False, "error": "当前网银使用手工登录"}), 400
+            if action == "credential_status":
+                try:
+                    values = bank_sync.read_credentials(url, account_key)
+                except Exception:
+                    values = None
+                client_no, username, password = values if values else ("", "", "")
+                return jsonify({"success": True, "data": {
+                    "saved": bool(values), "client_no": client_no, "username": username,
+                    "has_password": bool(password),
+                    "rpa_available": bool(bank_sync.rpa_migrate.load(bank_code)),
+                }})
+            try:
+                if action == "forget_credentials":
+                    bank_sync.forget_credentials(url, account_key)
+                else:
+                    password = str(payload.get("password") or "")
+                    if not password:
+                        try:
+                            previous = bank_sync.read_credentials(url, account_key)
+                        except Exception:
+                            previous = None
+                        if previous and previous[2]:
+                            password = previous[2]
+                    credentials = (str(payload.get("client_no") or "").strip(),
+                                   str(payload.get("username") or "").strip(), password)
+                    bank_sync.write_credentials(url, account_key, *credentials)
+                    if bank_sync.read_credentials(url, account_key) != credentials:
+                        return jsonify({"success": False, "error": "凭据写入后无法读回，请检查 Windows 凭据管理器"}), 500
+            except ValueError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 400
+            except Exception:
+                return jsonify({"success": False, "error": "Windows 凭据管理器不可用，请在网银窗口手工登录"}), 500
+            return jsonify({"success": True})
+        if period:
+            workflow_id, rule = "", {}
+        elif bank_code != "other":
+            workflow_id, rule = "", {}
+        elif sync_dates:
+            rule = candidate.get("rule", {})
+            if payload.get("demonstrate") is True:
+                workflow_id, rule = "", {}
+        elif manual:
+            rule = {}
+        elif candidates:
+            rule = candidate.get("rule", {})
+        else:
+            rule = {}
+        started = bank_job.start_job({
+            "url": url, "company_id": company_id, "account_id": account_key,
+            "account_no": account_no, "rule": rule, "days": days, "manual": manual,
+            "period": [period[0].isoformat(), period[1].isoformat()] if period else None,
+            "sync_dates": [day.isoformat() for day in sync_dates] if sync_dates else None,
+            "workflow_id": workflow_id if sync_dates else "",
+            "bank": bank_code, "browser": browser_choice, "browser_path": browser_path,
+        })
+        if not started.get("ok"):
+            return jsonify({"success": False, "error": started.get("error") or "无法启动同步进程"}), 409
+        job_id = started["job_id"]
+        just_started = True
+    else:
+        scope = {}
+        if request.method == "GET" and request.args.get("account_id"):
+            try:
+                q_company = int(request.args.get("company_id") or 1)
+            except (TypeError, ValueError):
+                q_company = 1
+            scope = {"company_id": q_company,
+                     "account_id": _bank_account_key(q_company, str(request.args.get("account_id") or ""))}
+        job_id = bank_job.current_job_id() or bank_job.latest_job_id(**scope)
+    if not job_id:
+        return jsonify({"success": True, "data": None})
+
+    data = bank_job.describe(job_id)
+    alive = bool(data.get("alive")) and data.get("state") not in bank_job.TERMINAL
+    if request.method == "DELETE":
+        bank_job.cancel(job_id)
+    elif request.method == "POST" and action == "imported":
+        target_job = str(payload.get("session_id") or "").strip()
+        if not (target_job and bank_job.job_dir(target_job).is_dir()):
+            target_job = job_id
+        bank_job.mark_imported(target_job, str(payload.get("id") or "").strip())
+    elif request.method == "POST" and not just_started:
+        if not alive:
+            return jsonify({"success": False, "error": "本次同步已结束，请重新打开网银"}), 409
+        if action == "export":
+            label = str(payload.get("label") or "").strip()
+            if not bank_sync.EXPORT_TEXT.fullmatch(label):
+                return jsonify({"success": False, "error": "请填写网银页面上的下载或导出按钮文字"}), 400
+            bank_job.send(job_id, {"command": "export", "label": label})
+        elif action in {"save_recording", "record", "replay", "retry_portal", "focus"}:
+            bank_job.send(job_id, {"command": action})
+        else:
+            return jsonify({"success": False, "error": f"不支持的网银操作：{action or '空'}"}), 400
+
+    data = bank_sync_import.reconcile(job_id, _bank_conn)
+    data.update(id=job_id, saved_steps=data.get("saved_steps", 0), saved_kinds=data.get("saved_kinds", []))
+    return jsonify({"success": True, "data": data})
+
+
+@app.route("/api/bank-sync/log/<job_id>")
+def bank_sync_log(job_id: str):
+    """同步子进程的诊断日志（打包版没有控制台，崩溃栈只在这里）。"""
+    if not is_local_request():
+        return jsonify({"success": False, "error": "local access only"}), 403
+    if not re.fullmatch(r"[0-9A-Za-z_]+", job_id or ""):
+        return jsonify({"success": False, "error": "无效的任务编号"}), 400
+    mods = _bank_modules()
+    if mods.get("error"):
+        return jsonify({"success": False, "error": mods["error"]}), 503
+    text = mods["job"].log_tail(job_id)
+    return jsonify({"success": True, "data": {"log": text or "（暂无日志）"}})
+
+
+def _bank_log_export_dir() -> Path:
+    home = Path(os.path.expanduser("~"))
+    for rel in ("Desktop", "桌面", "OneDrive/Desktop", "OneDrive/桌面", "Downloads", "下载"):
+        candidate = home / rel
+        if candidate.is_dir():
+            return candidate
+    return home
+
+
+@app.route("/api/bank-sync/log/export", methods=["POST"])
+def bank_sync_log_export():
+    """把这次网银同步的诊断日志导成 txt 放到桌面，方便直接发给助手分析。"""
+    import platform as _platform
+
+    if not is_local_request():
+        return jsonify({"success": False, "error": "local access only"}), 403
+    mods = _bank_modules()
+    if mods.get("error"):
+        return jsonify({"success": False, "error": mods["error"]}), 503
+    bank_job = mods["job"]
+    payload = request.get_json(silent=True) or {}
+    job_id = str(payload.get("job_id") or request.args.get("job_id") or "").strip()
+    if not job_id:
+        job_id = str(bank_job.latest_job_id() or "")
+    if not job_id or not re.fullmatch(r"[0-9A-Za-z_]+", job_id):
+        return jsonify({"success": False, "error": "这次还没有同步任务，没有日志可导出"}), 400
+    job_dir = bank_job.job_dir(job_id)
+    if not job_dir.is_dir():
+        return jsonify({"success": False, "error": "找不到这次任务的目录"}), 404
+    state = bank_job.read_state(job_id) or {}
+    described = bank_job.describe(job_id) or {}
+    bank_names = {"boc": "中国银行", "bocd": "成都银行", "icbc": "工商银行"}
+    bank = str(state.get("bank") or "")
+    bank_label = bank_names.get(bank, "其他银行")
+    dates = state.get("sync_dates") or []
+    span = f"{dates[0]} 至 {dates[1]}" if len(dates) == 2 else "（未指定）"
+    lines = [
+        "首席执行官 · 网银同步诊断日志",
+        f"导出版本：{APP_VERSION}",
+        f"导出时间：{datetime.now():%Y-%m-%d %H:%M:%S}",
+        f"电脑系统：{_platform.platform()}",
+        f"任务编号：{job_id}",
+        f"银行：{bank_label}（{bank or 'other'}）",
+        f"网银地址：{state.get('url') or ''}",
+        f"账户尾号：{state.get('account_tail') or ''}",
+        f"查询区间：{span}",
+        f"任务状态：{state.get('state') or ''}",
+        f"当前消息：{state.get('message') or ''}",
+        "状态标记：登录 {0} · 自动执行 {1} · 结果 {2}".format(
+            state.get("login_status") or "-", state.get("replay_status") or "-",
+            state.get("replay_outcome") or "-"),
+    ]
+    phases = described.get("phases") or state.get("phases") or []
+    if phases:
+        lines.append("阶段进度：")
+        marks = {"done": "✓", "failed": "✗", "warning": "!", "running": "●", "pending": "○"}
+        for phase in phases:
+            detail = f" {phase.get('detail')}" if phase.get("detail") else ""
+            lines.append(f"  {marks.get(phase.get('status'), '·')} {phase.get('label') or phase.get('key')}"
+                         f"：{phase.get('status') or ''}{detail}")
+    auto = described.get("auto_import") or state.get("auto_import") or {}
+    if auto:
+        lines.append(
+            f"自动入账：流水 {auto.get('inserted', 0)} 笔（重复 {auto.get('duplicated', 0)}）"
+            f" · 回单 {auto.get('receipt_inserted', 0)} 张（匹配 {auto.get('receipt_matched', 0)}）"
+            f" · 待核对文件 {len(described.get('files') or [])} 个")
+    lines += ["", "=" * 60, "【运行日志】（完整）", "=" * 60,
+              bank_job.log_tail(job_id, lines=100000) or "（暂无日志）",
+              "", "=" * 60, "【状态快照 state.json】", "=" * 60]
+    try:
+        snapshot = {k: v for k, v in state.items() if k != "alive"}
+        lines.append(json.dumps(snapshot, ensure_ascii=False, indent=1, default=str))
+    except Exception:
+        lines.append("（state.json 无法序列化）")
+    try:
+        app_log = get_log_path()
+        raw = app_log.read_text(encoding="utf-8", errors="replace").splitlines()[-4000:]
+        keep = [ln for ln in raw if ln.strip() and "werkzeug" not in ln][-120:]
+        if keep:
+            lines += ["", "=" * 60, "【应用日志·最后 120 条（已过滤轮询请求）】", "=" * 60]
+            lines.extend(keep)
+    except Exception:
+        pass
+    filename = f"首席执行官网银同步日志_{bank_label}_{job_id}.txt"
+    try:
+        target = _bank_log_export_dir() / filename
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception as exc:
+        return jsonify({"success": False, "error": f"保存失败：{exc}"}), 500
+    return jsonify({"success": True, "data": {"path": str(target), "name": filename}})
+
+
+@app.route("/api/bank-sync/files/<job_id>/<file_id>")
+def bank_sync_file(job_id: str, file_id: str):
+    if not is_local_request():
+        return jsonify({"success": False, "error": "local access only"}), 403
+    mods = _bank_modules()
+    if mods.get("error"):
+        return jsonify({"success": False, "error": mods["error"]}), 503
+    bank_job = mods["job"]
+    if file_id in bank_job.imported_ids(job_id):
+        return jsonify({"success": False, "error": "该文件已确认导入"}), 404
+    path = bank_job.file_path(job_id, file_id)
+    if path is None:
+        return jsonify({"success": False, "error": "该文件不在待导入列表中"}), 404
+    name = next((item.get("name") for item in bank_job.describe(job_id).get("files", [])
+                 if item.get("id") == file_id), path.name)
+    result = send_file(path, download_name=str(name), mimetype="application/octet-stream", max_age=0)
+    result.headers["Cache-Control"] = "no-store"
+    return result
 
 
 # ---------------------------------------------------------------------------

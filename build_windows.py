@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "首席执行官"
-APP_VERSION = "1.4.5"
+APP_VERSION = "1.4.6"
 ENTRY = "desktop_launcher.py"
 BUILD_DIR = ROOT / "build"
 VERSION_FILE = BUILD_DIR / "version_info.txt"
@@ -104,6 +104,8 @@ def build(onedir: bool = True) -> int:
         "--add-data", f"{ROOT / 'assets'};assets",
         "--add-data", f"{ROOT / 'app.ico'};.",
         "--add-data", f"{ROOT / 'backend' / 'word_pdf_bridge.ps1'};backend",
+        # v1.4.6 网银同步：工行 CFCA 安全控件浏览器扩展随包携带（浏览器启动时 --load-extension）
+        "--add-data", f"{ROOT / 'backend' / 'bank_flows' / 'extensions'};backend/bank_flows/extensions",
         "--collect-all", "rapidocr_onnxruntime",
         "--collect-binaries", "onnxruntime",
         "--hidden-import", "onnxruntime",
@@ -132,6 +134,21 @@ def build(onedir: bool = True) -> int:
         "--hidden-import", "backend.etax.tasks",
         "--hidden-import", "backend.etax.helpers",
         "--hidden-import", "backend.etax.session",
+        # v1.4.6 网银同步（自资金助手 1.8.7 移植）：子进程入口与内置流程；win32cred 为函数内
+        # 延迟导入，PyInstaller 静态分析看不到，需显式声明（Windows 凭据管理器存网银凭据）。
+        "--hidden-import", "backend.bank_sync_runner",
+        "--hidden-import", "backend.bank_sync",
+        "--hidden-import", "backend.bank_sync_import",
+        "--hidden-import", "backend.bank_job",
+        "--hidden-import", "backend.bank_sync_boc",
+        "--hidden-import", "backend.bank_sync_recording",
+        "--hidden-import", "backend.bank_flows",
+        "--hidden-import", "backend.bank_flows.browser",
+        "--hidden-import", "backend.bank_flows.boc",
+        "--hidden-import", "backend.bank_flows.bocd",
+        "--hidden-import", "backend.bank_flows.icbc",
+        "--hidden-import", "win32cred",
+        "--hidden-import", "pywintypes",
         # v1.2.4 申报表解析：pdfplumber 在 tax_filing_importer 里是函数内延迟导入，
         # 静态分析看不到；它的依赖链（pdfminer.six / pypdfium2）也需显式带入。
         "--hidden-import", "pdfplumber",

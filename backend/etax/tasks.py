@@ -42,6 +42,7 @@ from .helpers import (AUTO_MODE, _month_input, activate_tab, archive, captured_d
                       select_by_item_label,
                       snapshot_download_dir, snapshot_system_downloads,
                       expand_xml_zips, prefer_named, report, sniff_extension, wait_any_download)
+from .sheet_names import resolve_sheet_name
 
 _EXT_BY_FMT = {"PDF": ".pdf", "OFD": ".ofd", "XML": ".xml"}
 _ACCEPT_BY_FMT = {"PDF": {".pdf"}, "OFD": {".ofd"}, "XML": {".xml", ".zip"}}
@@ -365,9 +366,6 @@ def _hover_invoice_menu(page: Page) -> bool:
     return False
 
 
-_LOGIN_URL_HINT = re.compile(r"login|tpass", re.I)
-
-
 def _fresh_portal_tab(page: Page) -> Page | None:
     """换一个新标签重新打开门户首页，丢掉旧标签里失效的 SSO 内存状态。
 
@@ -379,6 +377,9 @@ def _fresh_portal_tab(page: Page) -> Page | None:
     标签里生效），此时再换一个新标签通常就正常。所以遇到登录页不急着返回，
     先换标签重试；两次都落到登录页才按「需要重新登录」处理——否则调用方会
     拿着登录页去点「发票业务」，白等一轮 10 秒超时，用户看到的就是「打不开」。
+    四川站（2.7.0 日志）：/loginb/ 本身是登录态后的企业办税首页（路径带
+    login），不能按 URL 里有没有 login 就丢掉——否则新标签永远打开公共首页，
+    被误判成「落到登录页」并反复重试。
     """
     context = page.context
     login_tab = None
@@ -393,7 +394,8 @@ def _fresh_portal_tab(page: Page) -> Page | None:
         address = config.ETAX_HOME
         try:
             url = page.url or ""
-            if is_portal_home(page) and url and not _LOGIN_URL_HINT.search(url):
+            host = (urlsplit(url).hostname or "").lower()
+            if is_portal_home(page) and url and not host.startswith("tpass."):
                 address = url
         except PlaywrightError:
             pass
@@ -4394,6 +4396,11 @@ def retrieve_invoice_submissions(page: Page, submissions: list[OriginalSubmissio
 def _electronic_invoice_dates(detail_files: list[Path]) -> dict[str, str] | None:
     """读取同一批明细里的电子票号码和开票日，用于核对批量取件。"""
     import openpyxl
+    try:
+        from ..openpyxl_compat import patch_openpyxl_filter_tolerance
+    except ImportError:
+        from openpyxl_compat import patch_openpyxl_filter_tolerance
+    patch_openpyxl_filter_tolerance()
 
     dates = {}
     read_sheet = False
@@ -4401,8 +4408,8 @@ def _electronic_invoice_dates(detail_files: list[Path]) -> dict[str, str] | None
         try:
             workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
             try:
-                sheet = next((workbook[name] for name in ("发票基础信息", "信息汇总表")
-                              if name in workbook.sheetnames), None)
+                sheet_name = resolve_sheet_name(workbook.sheetnames, "发票基础信息", "信息汇总表")
+                sheet = workbook[sheet_name] if sheet_name else None
                 if sheet is None:
                     continue
                 rows = sheet.values
@@ -6316,3 +6323,414 @@ def export_tax_return_files(page: Page, on_step=None, d1: str | None = None,
     if len(unique) < len(files):
         _notify(on_step, f"同表同属期已保留最后申报版本，合并 {len(files) - len(unique)} 份重复表单")
     return archive([file for _, file in unique.values()], "纳税申报表", tag="申报表")
+
+
+# ---------------------------------------------------------------------------
+# 任务 9：财务报表报送（季报 / 年报）
+# 北京站 2026-12-17 实测路径：
+#   我要查询 → 一户式查询 → 财务报表申报信息查询（/szc/szzh/sbss/view/#/zhcx/cwbbxxcx）
+#   查询条件：财务报表小类（默认全部）/ 报表所属期起止 / 录入日期起止（都必填）
+#   税局限制：两个日期区间起止跨度都不能超过一年，且止日不能晚于今天
+#   结果表：序号 / 财务报表种类 / 报表所属期起 / 报表所属期止 / 录入日期
+#   点「财务报表种类」打开详情页（#/zhcx/cwbbxxcxxq?...）→ 右上角「导出」直接下载 PDF
+# ---------------------------------------------------------------------------
+_FIN_QUERY_LABEL = "财务报表申报信息查询"
+
+
+class FinancialReportNoData(RuntimeError):
+    """所选期间内没有财务报表报送记录（不是故障，按完成处理）。"""
+
+
+def is_fin_report_query_page(page: Page) -> bool:
+    return (not _is_login_page(page)
+            and _body_has(page, "财务报表小类", "报表所属期", "录入日期")
+            and _menu_visible(page, "查询"))
+
+
+def _fin_report_menu(page: Page, ready) -> Page:
+    if not _menu_visible(page, _FIN_QUERY_LABEL):
+        page = _expand_menu(page, "我要查询", lambda p: _menu_visible(p, "一户式查询")
+                            or _menu_visible(p, _FIN_QUERY_LABEL))
+    if not _menu_visible(page, _FIN_QUERY_LABEL):
+        page = _expand_menu(page, "一户式查询", lambda p: _menu_visible(p, _FIN_QUERY_LABEL))
+    return _menu_page(page, _FIN_QUERY_LABEL, ready, seconds=25)
+
+
+def _find_fin_report_page(page: Page, ready) -> Page:
+    """到「财务报表申报信息查询」页：优先复用现有标签/门户菜单，失败再用深链。"""
+    existing = _existing_tab(page, ready)
+    if existing is not None:
+        return existing
+    portal = _existing_tab(page, is_portal_home)
+    if portal is None:
+        try:
+            portal = goto_portal_home(page)
+        except (RuntimeError, PlaywrightError) as exc:
+            log(f"查找企业门户失败：{human_error(exc)}")
+            portal = None
+    login_page = None
+    if portal is not None:
+        if _is_login_page(portal):
+            login_page = portal
+        else:
+            try:
+                return _fin_report_menu(portal, ready)
+            except BusinessLoginRequired:
+                raise
+            except (RuntimeError, PlaywrightError) as exc:
+                log(f"「{_FIN_QUERY_LABEL}」菜单暂不可用：{human_error(exc)}")
+    tab = page.context.new_page()
+    try:
+        opened = _open_portal_page(
+            tab, config.PATH_FIN_REPORT_QUERY, "cwbbxxcx",
+            ("财务报表小类", "报表所属期", "录入日期"),
+            timeout=15000, settle=10, login_label=_FIN_QUERY_LABEL)
+    except BusinessLoginRequired:
+        tab.close()
+        raise
+    if opened and ready(tab):
+        return tab
+    tab.close()
+    if login_page is not None:
+        raise BusinessLoginRequired(login_page, _FIN_QUERY_LABEL)
+    raise RuntimeError(f"未找到可用的「{_FIN_QUERY_LABEL}」企业页面")
+
+
+def _enter_fin_report_query(page: Page) -> Page:
+    return _find_fin_report_page(page, is_fin_report_query_page)
+
+
+def _fin_close_message(page: Page) -> str:
+    """关掉税局的提示弹窗（如「起止跨度不能超过一年」），返回弹窗文案。"""
+    for frame in page.frames:
+        try:
+            dialogs = frame.locator(".t-dialog:visible, .el-dialog:visible, "
+                                    "[role=dialog]:visible, .ant-modal:visible")
+            for dialog in dialogs.all():
+                try:
+                    text = " ".join(dialog.inner_text(timeout=1200).split())
+                except PlaywrightError:
+                    continue
+                if not text:
+                    continue
+                button = dialog.locator("button:visible, [role=button]:visible").filter(
+                    has_text=re.compile(r"^\s*(确定|知道了|关闭|是)\s*$")).first
+                try:
+                    if button.count():
+                        button.click(timeout=2000)
+                    else:
+                        page.keyboard.press("Escape")
+                except PlaywrightError:
+                    pass
+                page.wait_for_timeout(300)
+                return text
+        except PlaywrightError:
+            continue
+    return ""
+
+
+def _fin_query_windows(d1: str, d2: str, today: str | date | None = None) -> list[dict]:
+    """把查询区间拆成税局允许的窗口：所属期、录入日期各自跨度 ≤ 365 天且不晚于今天。
+
+    - 所属期：用户所选 [d1, d2]，超一年按 365 天拆段；
+    - 录入日期：财务报表可能在所属期结束后数月才报送/更正，所以每段所属期都要把
+      录入日期从该段起始日查到今天（税局限一年，同样按 365 天拆段）。
+    """
+    if isinstance(today, date):
+        today_day = today
+    elif today:
+        today_day = date.fromisoformat(today)
+    else:
+        today_day = date.today()
+    first = date.fromisoformat(d1)
+    last = min(date.fromisoformat(d2), today_day)
+    if first > last:
+        return []
+    windows: list[dict] = []
+    for ps, pe in _date_windows(first.isoformat(), last.isoformat()):
+        for es, ee in _date_windows(ps, today_day.isoformat()):
+            windows.append({"period_start": ps, "period_end": pe,
+                            "entry_start": es, "entry_end": ee})
+    return windows
+
+
+def _fin_row_fields(row: dict) -> dict | None:
+    """把财务报表查询结果的一行转成字段；不是数据行（如「暂无数据」）返回 None。"""
+    cells = [str(c or "").strip() for c in (row.get("cells") or [])]
+    columns = [str(c or "") for c in (row.get("columns") or [])]
+    if not cells:
+        return None
+    serial = bool(re.fullmatch(r"\d+", cells[0])) and len(cells) >= 5
+    offset = 1 if serial else 0
+    if len(cells) < offset + 4:
+        return None
+    kind, ps, pe, filed = (cells[offset + i] for i in range(4))
+    ps, pe = ps.replace("/", "-"), pe.replace("/", "-")
+    if not (_ISO_DAY.fullmatch(ps) and _ISO_DAY.fullmatch(pe)) or ps > pe:
+        return None
+    match = _ISO_DAY.search(filed.replace("/", "-"))
+    kind_col = next((i for i, name in enumerate(columns) if "种类" in name), offset)
+    return {"kind": kind, "period_start": ps, "period_end": pe,
+            "filed": match[0] if match else "", "kind_col": kind_col}
+
+
+def _fin_read_rows(page: Page, d1: str, d2: str) -> list[tuple[dict, dict]]:
+    out: list[tuple[dict, dict]] = []
+    for row in _table_records(page, ("查看", "详情", "导出")):
+        fields = _fin_row_fields(row)
+        if not fields:
+            continue
+        if fields["period_start"] < d1 or fields["period_end"] > d2:
+            continue
+        out.append((row, fields))
+    return out
+
+
+def _fin_fill_dates(page: Page, label: str, d1: str, d2: str) -> bool:
+    """设置财务报表查询页的日期区间（起/止各自独立的 TDesign 单日期控件）。
+
+    北京实测：两个日期框都会校验「起止跨度不能超过一年」，且改一个框时若整体不合法，
+    税局会弹提示并把这个框清空（例：当前 起 2026-12-01 / 止 2026-12-17，直接改 起
+    到 2025-01-01 会弹「跨度不能超过一年」且 起 被清空）；先把「止」改到目标日，
+    TDesign 会顺带清掉旧的「起」，再依次补齐「起」「止」即可稳定落地。
+    """
+    if d2 < d1:
+        d1, d2 = d2, d1
+    for _ in range(3):
+        values = _read_query_dates(page, label)
+        if len(values) != 2:
+            return False
+        if values == [d1, d2]:
+            return True
+        if values[1] != d2:
+            fields = _query_date_controls(page, label)
+            if len(fields) != 2:
+                return False
+            _select_calendar_day(page, fields[1], d2)
+            page.wait_for_timeout(300)
+            _fin_close_message(page)
+            values = _read_query_dates(page, label)
+            if values == [d1, d2]:
+                return True
+        if len(values) == 2 and values[0] != d1:
+            fields = _query_date_controls(page, label)
+            if len(fields) != 2:
+                return False
+            _select_calendar_day(page, fields[0], d1)
+            page.wait_for_timeout(300)
+            _fin_close_message(page)
+            values = _read_query_dates(page, label)
+            if values == [d1, d2]:
+                return True
+        if len(values) == 2 and values[0] == d1 and values[1] != d2:
+            fields = _query_date_controls(page, label)
+            if len(fields) != 2:
+                return False
+            _select_calendar_day(page, fields[1], d2)
+            page.wait_for_timeout(300)
+            _fin_close_message(page)
+            values = _read_query_dates(page, label)
+            if values == [d1, d2]:
+                return True
+    log(f"「{label}」未能设为 {d1} 至 {d2}，页面当前：{_read_query_dates(page, label)}")
+    return False
+
+
+def _fin_collect_window(page: Page, win: dict, on_step=None) -> bool:
+    """设置一个查询窗口的日期并点「查询」。返回 False 表示控件未接受（已提示）。"""
+    _notify(on_step, f"正在查询财务报表：所属期 {win['period_start']} 至 {win['period_end']}，"
+                     f"录入日期 {win['entry_start']} 至 {win['entry_end']}")
+    _fin_close_message(page)
+    if not _fin_fill_dates(page, "报表所属期", win["period_start"], win["period_end"]):
+        message = _fin_close_message(page)
+        _notify(on_step, f"报表所属期未能设为 {win['period_start']} 至 {win['period_end']}"
+                         + (f"（{message}）" if message else ""), warning=True)
+        return False
+    if not _fin_fill_dates(page, "录入日期", win["entry_start"], win["entry_end"]):
+        message = _fin_close_message(page)
+        _notify(on_step, f"录入日期未能设为 {win['entry_start']} 至 {win['entry_end']}"
+                         + (f"（{message}）" if message else ""), warning=True)
+        return False
+    if not (click_button(page, "查询") or click_text(page, "查询", exact=True)):
+        raise RuntimeError("未找到「查询」按钮")
+    _wait_table(page)
+    page.wait_for_timeout(2000)
+    message = _fin_close_message(page)
+    if message:
+        _notify(on_step, f"财务报表查询提示：{message}", warning=True)
+        return False
+    return True
+
+
+def _fin_click_row(page: Page, row: dict, fields: dict) -> None:
+    frame = row.get("frame") or page
+    tr = frame.locator(f"tr[data-tax-table-row='{row['index']}']").first
+    cell = tr.locator("td").nth(fields["kind_col"])
+    target = cell.locator("a,button,[role=button],span").first
+    if target.count():
+        target.click(timeout=5000)
+    else:
+        cell.click(timeout=5000)
+
+
+def _fin_wait_detail(page: Page, before_pages: set):
+    """点击报表种类后返回 (详情页, 是否同标签打开)。"""
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        for candidate in page.context.pages:
+            try:
+                if candidate.is_closed() or candidate in before_pages:
+                    continue
+                if "cwbbxxcxxq" in (candidate.url or ""):
+                    return candidate, False
+            except PlaywrightError:
+                continue
+        try:
+            if "cwbbxxcxxq" in (page.url or ""):
+                return page, True
+        except PlaywrightError:
+            pass
+        page.wait_for_timeout(300)
+    return None, False
+
+
+def _fin_export_button(detail: Page):
+    for frame in detail.frames:
+        try:
+            hits = frame.locator("button:visible, [role=button]:visible, .t-button:visible, a:visible").filter(
+                has_text=re.compile(r"^\s*导出\s*$"))
+            for index in range(hits.count()):
+                button = hits.nth(index)
+                if button.is_visible() and button.is_enabled():
+                    return button
+        except PlaywrightError:
+            continue
+    return None
+
+
+def _fin_download_from_detail(detail: Page, fields: dict, on_step=None) -> list[Path]:
+    deadline = time.time() + 25
+    button = None
+    while time.time() < deadline:
+        message = _fin_close_message(detail)
+        if message:
+            log(f"财务报表详情页提示：{message}")
+        button = _fin_export_button(detail)
+        if button is not None:
+            break
+        detail.wait_for_timeout(400)
+    label = f"{fields['kind']}（{fields['period_start']} 至 {fields['period_end']}）"
+    if button is None:
+        _notify(on_step, f"{label} 详情页未找到「导出」按钮", warning=True)
+        return []
+    before = len(captured_downloads())
+    try:
+        button.click(timeout=6000)
+    except PlaywrightError as exc:
+        _notify(on_step, f"{label}「导出」点击失败：{human_error(exc)}", warning=True)
+        return []
+    detail.wait_for_timeout(600)
+    _dialog_click(detail, "确定", "确认", "是", purpose="导出")
+    files: list[Path] = []
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        detail.wait_for_timeout(400)
+        fresh = [p for p in captured_downloads()[before:] if p.exists() and p.stat().st_size > 0]
+        if fresh:
+            sizes = [p.stat().st_size for p in fresh]
+            detail.wait_for_timeout(500)
+            if all(p.exists() and p.stat().st_size == size for p, size in zip(fresh, sizes)):
+                files = fresh
+                break
+    if not files:
+        _notify(on_step, f"{label} 导出后未等到文件", warning=True)
+        return []
+    pdfs = _filing_pdfs(files, (fields["period_start"], fields["period_end"]),
+                        row_title=fields["kind"])
+    return [p for p in pdfs if p.exists() and sniff_extension(p) == ".pdf"]
+
+
+def export_financial_reports(page: Page, on_step=None, d1: str | None = None,
+                             d2: str | None = None, on_login=None) -> list[Path]:
+    """财务报表报送（季报/年报）：查询 → 逐份打开报表 → 导出 PDF → 归档。"""
+    log("=== 财务报表报送：查询并导出 ===")
+    start, end = sorted((d1, d2)) if d1 and d2 else _ask_range()
+    windows = _fin_query_windows(start, end)
+    if not windows:
+        raise FinancialReportNoData(f"查询期间（{start} 至 {end}）内没有财务报表报送记录")
+    _notify(on_step, "正在打开财务报表申报信息查询")
+    page = _with_filing_login(page, _enter_fin_report_query, on_login)
+    if page is None:
+        raise RuntimeError("未进入财务报表申报信息查询")
+
+    seen_rows = False
+    exported: dict[tuple[str, str, str], tuple[str, list[Path]]] = {}
+    for win in windows:
+        if not is_fin_report_query_page(page):
+            page = _with_filing_login(page, _enter_fin_report_query, on_login) or page
+        if not _fin_collect_window(page, win, on_step):
+            continue
+        visited_pages = 0
+        while True:
+            pairs = _fin_read_rows(page, start, end)
+            if pairs:
+                seen_rows = True
+            restart = False
+            for row, fields in pairs:
+                key = (fields["kind"], fields["period_start"], fields["period_end"])
+                already = exported.get(key)
+                if already and already[0] >= fields["filed"]:
+                    continue
+                _notify(on_step, f"正在打开 {fields['kind']}（{fields['period_start']} 至 {fields['period_end']}）")
+                before_pages = {p for p in page.context.pages if not p.is_closed()}
+                try:
+                    _fin_click_row(page, row, fields)
+                except PlaywrightError as exc:
+                    _notify(on_step, f"打开 {fields['kind']}（{fields['period_start']}）失败："
+                                     f"{human_error(exc)}", warning=True)
+                    continue
+                detail, same_tab = _fin_wait_detail(page, before_pages)
+                if detail is None:
+                    _notify(on_step, f"未打开 {fields['kind']}（{fields['period_start']} 至 "
+                                     f"{fields['period_end']}）的详情页", warning=True)
+                    try:
+                        page.wait_for_timeout(800)
+                    except PlaywrightError:
+                        pass
+                    continue
+                try:
+                    detail.wait_for_timeout(600)
+                    pdfs = _fin_download_from_detail(detail, fields, on_step)
+                finally:
+                    if same_tab:
+                        try:
+                            page.go_back(wait_until="domcontentloaded", timeout=8000)
+                            page.wait_for_timeout(1200)
+                        except PlaywrightError:
+                            pass
+                    else:
+                        try:
+                            detail.close()
+                        except PlaywrightError:
+                            pass
+                if pdfs:
+                    exported[key] = (fields["filed"], pdfs)
+                    _notify(on_step, f"已导出 {fields['kind']}（{fields['period_start']} 至 {fields['period_end']}）")
+                if same_tab:
+                    page = _with_filing_login(page, _enter_fin_report_query, on_login) or page
+                    restart = True
+                    break
+            if restart:
+                continue
+            visited_pages += 1
+            if visited_pages >= 20 or not goto_next_page(page):
+                break
+    if not exported:
+        if seen_rows:
+            _notify(on_step, "查到财务报表记录，但没有成功导出 PDF", warning=True)
+            return []
+        raise FinancialReportNoData(f"查询期间（{start} 至 {end}）内没有财务报表报送记录")
+    files = [p for _, pdfs in exported.values() for p in pdfs]
+    archived = archive(files, "纳税申报表", tag="财务报表")
+    _notify(on_step, f"已导出 {len(archived)} 份财务报表")
+    return archived

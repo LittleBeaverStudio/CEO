@@ -13,3 +13,5 @@ rapidocr-onnxruntime>=1.4
 numpy>=1.26
 playwright>=1.40
 pdfplumber>=0.11
+# v1.4.6 网银同步：内置银行登录信息存 Windows 凭据管理器（win32cred）
+pywin32>=306 ; sys_platform == "win32"

@@ -591,9 +591,33 @@ def _run_etax_job() -> int:
     return runner.main(["--job", job_dir])
 
 
+def _run_bank_sync_job() -> int:
+    """v1.4.6：网银同步子进程入口（自资金助手 1.8.7 移植）。
+
+    打包后由 exe 自身以 `--bank-sync-job <job_dir>` 拉起，必须在 main() 之前分流：
+    不起 Flask、不建托盘、不开窗口，否则采集子进程会和主服务抢端口。
+    """
+    idx = sys.argv.index("--bank-sync-job")
+    job_dir = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else ""
+    if not job_dir:
+        return 2
+    os.environ.setdefault("CEO_APP_HOME", str(get_app_home()))
+    try:
+        log_file = open(Path(job_dir) / "log.txt", "a", encoding="utf-8", buffering=1)
+        sys.stdout = log_file
+        sys.stderr = log_file
+    except OSError:
+        pass
+    from backend import bank_sync_runner  # noqa: E402
+
+    return bank_sync_runner.main(["--job", job_dir])
+
+
 if __name__ == "__main__":
     if "--etax-job" in sys.argv:
         raise SystemExit(_run_etax_job())
+    if "--bank-sync-job" in sys.argv:
+        raise SystemExit(_run_bank_sync_job())
     try:
         main()
     except SystemExit:

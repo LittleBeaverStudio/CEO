@@ -204,6 +204,8 @@ def portal_url(path: str, home: str | None = None) -> str:
 
 PATH_FILING_DOWNLOAD = "/szzh/zhcx/sbxx/sbbdxz"
 PATH_FILING_QUERY = "/szzh/zhcx/sbxx/sbxxcx"
+# 北京站 2026-12-17 实测：财务报表信息查询（前端 hash 路由）
+PATH_FIN_REPORT_QUERY = "/szc/szzh/sbss/view/#/zhcx/cwbbxxcx"
 
 # 归档子目录（与发票助手的入库入口一一对应）
 CATEGORY_DIRS = {
@@ -234,6 +236,7 @@ MENUS = {
     "抵扣勾选": ["发票业务", "发票勾选确认", "抵扣类勾选"],
     "申报信息查询": ["我要查询", "一户式查询", "申报信息查询"],
     "申报表单下载": ["税务数字账户", "账户查询", "申报信息查询", "申报表单下载"],
+    "财务报表申报信息查询": ["我要查询", "一户式查询", "财务报表申报信息查询"],
 }
 
 STEP_TIMEOUT = 15_000  # Playwright locator timeouts are in milliseconds.
@@ -241,7 +244,7 @@ DOWNLOAD_TIMEOUT = 90
 
 # 单次查询上限：税局限制间隔一年（含首尾 365 天，间隔 364 天，自然年可一次查完）
 MAX_RANGE_DAYS = 365
-DEFAULT_SYNC_ITEMS = ("invoice_out", "originals_out", "invoice_in", "originals_in", "usage", "filing")
+DEFAULT_SYNC_ITEMS = ("invoice_out", "originals_out", "invoice_in", "originals_in", "usage", "filing", "finreport")
 
 
 def original_directions(items) -> set[str]:

@@ -252,6 +252,62 @@ def _date_from_line(line: str) -> str:
     return ""
 
 
+def _bare_label(line: str) -> str:
+    """判断整行是否只有标签（如「收款人名称：」），返回标签名。"""
+    match = re.fullmatch(r"\s*([\u4e00-\u9fa5A-Za-z]{2,12})\s*[：:]\s*", str(line or ""))
+    return match.group(1) if match else ""
+
+
+def _resolve_label_blocks(text: str, labels: tuple[str, ...], validator=None) -> tuple[dict[str, str], set[str]]:
+    """处理「一串值 + 一串纯标签」的并排排版（中国银行收/付款回单）。
+
+    PDF 文字层按绘制顺序输出，收款/付款两栏被拆成：
+        北京埃诺登科技有限公司      ← 付款人名称 的值
+        代发专用账户                ← 收款人名称 的值
+        付款人名称：                ← 纯标签行（冒号后为空）
+        收款人名称：
+    只按「上一行找值」会把两个字段都配到最近的那个值。这里按出现顺序配对：
+    连续的纯标签行，按顺序对应紧邻上方同数量的值行（从末尾对齐）。
+
+    返回值：(已配对字段, 出现过纯标签的字段名集合)。
+    集合用于抑制「配对失败后再往上下行乱找」——那种兜底在并排排版里必然串行。
+    """
+    lines = [ln.strip() for ln in str(text or "").splitlines()]
+    label_set = set(labels)
+    resolved: dict[str, str] = {}
+    seen: set[str] = set()
+    index = 0
+    while index < len(lines):
+        name = _bare_label(lines[index])
+        if name not in label_set:
+            index += 1
+            continue
+        block: list[tuple[int, str]] = []
+        while index < len(lines):
+            current = _bare_label(lines[index])
+            if current not in label_set:
+                break
+            block.append((index, current))
+            index += 1
+        seen.update(field for _, field in block)
+        values: list[str] = []
+        cursor = block[0][0] - 1
+        while cursor >= 0:
+            candidate = lines[cursor].strip()
+            if not candidate or _bare_label(candidate):
+                break
+            values.append(candidate)
+            cursor -= 1
+        values.reverse()
+        if len(values) >= len(block):
+            values = values[-len(block):]
+            for (_, field), value in zip(block, values):
+                if validator is not None and not validator(value):
+                    continue
+                resolved.setdefault(field, value)
+    return resolved, seen
+
+
 def _extract_labeled(text: str, labels: tuple[str, ...], pattern: str = r"[0-9A-Za-z\-]") -> str:
     """按优先级取「标签：值」；标签必须完整出现，避免 交易流水号 吃掉 流水号。"""
     for label in labels:
@@ -261,6 +317,71 @@ def _extract_labeled(text: str, labels: tuple[str, ...], pattern: str = r"[0-9A-
             if value:
                 return value
     return ""
+
+
+# 组织名/银行网点/账号的形态判定（用于「值在标签上一行」的两栏排版）
+_ORG_TAIL_RE = re.compile(r"(?:股份有限公司|有限责任公司|有限公司|公司|医院|门诊部|诊所|合作社|研究院|研究中心|中心|支行|分行|银行)$")
+_BANK_TAIL_RE = re.compile(r"(?:银行|支行|分行|营业部|信用社|联社)$")
+_ACCOUNT_RE = re.compile(r"[0-9A-Za-z\-]{6,32}")
+# 「付款人」这种短标签会命中「付款人账号/付款人开户行」等行，冒号后是别的字段时要跳过
+_LABEL_CONFLICT_RE = re.compile(r"^(账号|账户|开户行|行号|行名|地址|电话|证件|类型|行别|名称)")
+
+
+def _is_org(value: str) -> bool:
+    return 4 <= len(value) <= 40 and bool(_ORG_TAIL_RE.search(value))
+
+
+def _is_name_loose(value: str) -> bool:
+    """并排排版里按位置配对时用的宽松校验：排除金额/账号/带标签的值即可。"""
+    return 3 <= len(value) <= 40 and not re.search(r"\d", value) and "：" not in value and ":" not in value
+
+
+def _is_bank(value: str) -> bool:
+    return 4 <= len(value) <= 40 and bool(_BANK_TAIL_RE.search(value))
+
+
+def _is_account(value: str) -> bool:
+    return bool(_ACCOUNT_RE.fullmatch(value))
+
+
+def _value_near_label(text: str, labels: tuple[str, ...], validator, back: int = 2, ahead: int = 1) -> str:
+    """取标签对应的值，兼容「值画在标签上一行」的两栏排版（v1.6.2）。
+
+    中国银行「客户付费回单」的 PDF 文字层是按绘制顺序输出的：
+        付款人账号：337661881270
+        北京埃诺登科技有限公司      ← 值
+        付款人名称：                ← 标签（冒号后为空）
+        中国银行北京学清路支行      ← 值
+        付款人开户行：
+    旧逻辑只认「标签：值」同行，于是把「付款人名称」的值取成了下一行的开户行、
+    把开户行取成了「金额：CNY9.00」，`_fields_good` 判不过就整页 unparsed。
+    这里先在同行冒号后取，取不到再看上一行/下一行，并用字段形态校验挡掉错拿。
+    """
+    lines = [ln.strip() for ln in str(text or "").splitlines()]
+    for label in labels:
+        for idx, line in enumerate(lines):
+            if label not in line:
+                continue
+            tail = line.split(label, 1)[1].lstrip("：: \t").strip()
+            if tail and _LABEL_CONFLICT_RE.match(tail):
+                continue
+            if tail and validator(tail):
+                return tail
+            for step, limit in ((-1, back), (1, ahead)):
+                cursor, taken = idx, 0
+                while taken < limit:
+                    cursor += step
+                    if cursor < 0 or cursor >= len(lines):
+                        break
+                    candidate = lines[cursor].strip()
+                    if not candidate:
+                        taken += 1
+                        continue
+                    if validator(candidate):
+                        return candidate
+                    taken += 1
+    return ""
+
 
 
 def _extract_receipt_no_fuzzy(text: str) -> str:
@@ -305,9 +426,143 @@ def _collapse_spaced(text: str) -> str:
     return _ASCII_SPACE_RE.sub("", str(text or ""))
 
 
+_BJ_RECEIPT_LABELS = {
+    "付款人", "收款人", "账号", "付款行", "收款行", "业务种类", "日期",
+    "金额(小写)", "金额(大写)", "用途", "备注", "凭证号", "流水号",
+}
+_BJ_UPPER_AMOUNT_RE = re.compile(r"^[零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整正]+$")
+
+
+def _parse_beijing_receipt(text: str) -> dict[str, Any] | None:
+    """北京银行电子回单（PDF 文字层）。
+
+    版式（两栏，但 PDF 文字层常把相同值只输出一次）：
+        付 款 人 / 收 款 人 → 名称（相同只出现一行）
+        账 号 / 账 号 → 付款账号、收款账号（相同/缺失时只出现一行）
+        付 款 行 / 收 款 行 → 开户行
+        业 务 种 类 / 日 期 → 日期
+        金额（小写） → 金额；金额（大写）→ 大写金额
+        用 途 → 用途；备 注 → 备注
+        凭 证 号 / 流 水 号 → 凭证号（如 ACOR...，与流水表的「流水号」一致，用来匹配流水）
+                              和 32 位回单流水号
+    标签里的汉字常被 PDF 拆成「付  款  人」，所以先按去空白后的整行识别标签/取值。
+    """
+    compact = clean_text(text)
+    if "北京银行" not in compact or "电子回单" not in compact:
+        return None
+    if "付款人" not in compact and "收款人" not in compact:
+        return None
+    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    values: list[str] = []
+    for raw in raw_lines:
+        norm = clean_text(raw).replace("（", "(").replace("）", ")")
+        if "北京银行电子回单" in norm or norm.startswith("提示"):
+            continue
+        if norm.rstrip(":：") in _BJ_RECEIPT_LABELS:
+            continue
+        if re.fullmatch(r"\d+", norm) and len(norm) == 1:     # 页码之类的单字
+            values.append(raw)
+            continue
+        values.append(raw)
+
+    date_idx = amount_idx = None
+    receipt_date = ""
+    amount: float | None = None
+    for i, v in enumerate(values):
+        c = clean_text(v)
+        if not receipt_date and re.fullmatch(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", c):
+            receipt_date = normalize_date(c)
+            date_idx = i
+            continue
+        if date_idx is not None and i > date_idx and amount is None and re.fullmatch(r"[0-9][0-9,]*\.\d{1,2}", c):
+            amount = _norm_amount(c)
+            amount_idx = i
+    if date_idx is None and amount is None:
+        return None
+
+    names: list[str] = []
+    accounts: list[str] = []
+    banks: list[str] = []
+    txn_ref = ""
+    receipt_no = ""
+    first_account_idx = None
+    last_account_idx = None
+    for i, v in enumerate(values):
+        c = clean_text(v)
+        if re.fullmatch(r"\d{8,26}", c) and not re.fullmatch(r"(?:19|20)\d{6}", c):
+            accounts.append(c)
+            if first_account_idx is None:
+                first_account_idx = i
+            last_account_idx = i
+        if not txn_ref and re.fullmatch(r"[A-Za-z]{2,}[0-9A-Za-z]{5,}", c):
+            txn_ref = c
+        if not receipt_no and re.fullmatch(r"\d{26,40}", c):
+            receipt_no = c
+    if first_account_idx is not None:
+        names = [v.strip() for v in values[:first_account_idx]
+                 if not re.fullmatch(r"\d[\d,./-]*", clean_text(v)) and len(v.strip()) >= 2]
+    if last_account_idx is not None and date_idx is not None and last_account_idx + 1 < date_idx:
+        banks = [v.strip() for v in values[last_account_idx + 1:date_idx] if v.strip()]
+    elif last_account_idx is not None:
+        banks = [v.strip() for v in values[last_account_idx + 1:last_account_idx + 3] if v.strip()]
+
+    purpose = ""
+    remark = ""
+    if amount_idx is not None:
+        for v in values[amount_idx + 1:]:
+            c = clean_text(v)
+            if not c or c in {".", "-", "—"}:
+                continue
+            if re.fullmatch(r"\d{8,40}", c) or re.fullmatch(r"[A-Za-z]{2,}[0-9A-Za-z]{5,}", c):
+                continue
+            if c == clean_text(receipt_date) or (amount is not None and _norm_amount(c) == amount and "." in c):
+                continue
+            if _BJ_UPPER_AMOUNT_RE.fullmatch(c):
+                continue
+            if not purpose:
+                purpose = v.strip()
+            elif not remark:
+                remark = v.strip()
+                break
+
+    payer_name = payee_name = ""
+    if len(names) >= 2:
+        payer_name, payee_name = names[0], names[1]
+    elif len(names) == 1:
+        payer_name = payee_name = names[0]
+    payer_account = payee_account = ""
+    if len(accounts) >= 2:
+        payer_account, payee_account = accounts[0], accounts[1]
+    elif len(accounts) == 1:
+        payer_account = payee_account = accounts[0]
+    payer_bank = banks[0] if banks else ""
+    payee_bank = banks[1] if len(banks) >= 2 else ""
+
+    return {
+        "receipt_no": receipt_no,
+        "receipt_date": receipt_date,
+        "payer_name": payer_name,
+        "payee_name": payee_name,
+        "payer_account": payer_account,
+        "payee_account": payee_account,
+        "payer_bank": payer_bank,
+        "payee_bank": payee_bank,
+        "issuing_bank": "北京银行",
+        "amount": amount,
+        "txn_ref": txn_ref,
+        "summary": purpose or remark,
+        "bank_hint": "北京银行",
+    }
+
+
 def parse_receipt_text(text: str) -> dict[str, Any]:
     """从回单全文（文字层/Word 重排）提取结构化字段。"""
-    text = _collapse_spaced(unicodedata.normalize('NFKC', text))
+    # CEO 沿用 NFKC 归一：OCR 常输出全角数字/连字符（－），不归一会被流水号/日期正则截断
+    text = unicodedata.normalize("NFKC", text)
+    bj = _parse_beijing_receipt(text)
+    if bj is not None:
+        return bj
+    text = _collapse_spaced(text)
     fields: dict[str, Any] = {
         "receipt_no": "",
         "receipt_date": "",
@@ -338,40 +593,43 @@ def parse_receipt_text(text: str) -> dict[str, Any]:
     fields["txn_ref"] = _extract_labeled(
         text, ("交易流水号", "核心流水号", "业务流水号", "交易流水", "流水号", "业务编号", "参考号"))
 
-    # 付款人/收款人：带标签的优先（付款人名称：xxx / 付款户名：xxx / 户名 xxx）
+    # 付款人/收款人：先按「一串值 + 一串标签」的并排排版配对，再退回单行标签查找
+    block, block_seen = _resolve_label_blocks(
+        text, ("付款人名称", "付款方户名", "付款户名", "付款人", "收款人名称", "收款方户名", "收款户名", "收款人"),
+        validator=_is_name_loose)
     for key, section_labels in (
         ("payer_name", ("付款人名称", "付款方户名", "付款户名", "付款人")),
         ("payee_name", ("收款人名称", "收款方户名", "收款户名", "收款人")),
     ):
-        for label in section_labels:
-            match = re.search(
-                label + r"[：:\s]*([\u4e00-\u9fa5A-Za-z0-9（）()·]{4,40}?(?:股份有限公司|有限责任公司|有限公司|医院|门诊部|诊所|合作社|研究院|中心|支行|分行|银行))",
-                text)
-            if match:
-                fields[key] = match.group(1).strip()
-                break
-    # 账号
+        value = next((block[label] for label in section_labels if block.get(label)), "")
+        if not value and not any(label in block_seen for label in section_labels):
+            value = _value_near_label(text, section_labels, _is_org)
+        fields[key] = value
+    # 账号：先按同行冒号后取第一个账号串（不跨行），取不到再按上下行找
     for key, labels in (
         ("payer_account", ("付款人账号", "付款方账户", "付款账号", "付款账户", "付方账号")),
         ("payee_account", ("收款人账号", "收款方账户", "收款账号", "收款账户", "收方账号")),
     ):
+        value = ""
         for label in labels:
-            match = re.search(label + r"[:：\s]*([0-9A-Za-z\-]{6,32})", text)
+            match = re.search(label + r"[ \t：:]*([0-9A-Za-z\-]{6,32})", text)
             if match:
-                fields[key] = match.group(1)
+                value = match.group(1)
                 break
+        fields[key] = value or _value_near_label(text, labels, _is_account)
     # 开户行（v1.4.4：逐侧存，供回单归属判定——出单行对上哪一侧，那一侧就是回单所属单位）
+    bank_block, bank_seen = _resolve_label_blocks(
+        text, ("付款人开户行", "付款方开户行", "付款开户行", "付款行名称", "付方开户行",
+               "收款人开户行", "收款方开户行", "收款开户行", "收款行名称", "收方开户行"),
+        validator=_is_bank)
     for key, labels in (
         ("payer_bank", ("付款人开户行", "付款方开户行", "付款开户行", "付款行名称", "付方开户行")),
         ("payee_bank", ("收款人开户行", "收款方开户行", "收款开户行", "收款行名称", "收方开户行")),
     ):
-        for label in labels:
-            match = re.search(label + r"[:：\s]*([^\n｜|]{4,40})", text)
-            if match:
-                value = match.group(1).strip()
-                if value:
-                    fields[key] = value
-                    break
+        value = next((bank_block[label] for label in labels if bank_block.get(label)), "")
+        if not value and not any(label in bank_seen for label in labels):
+            value = _value_near_label(text, labels, _is_bank)
+        fields[key] = value
     if not fields["payer_bank"] or not fields["payee_bank"]:
         banks = re.findall(r"开户行(?:名称|网点)?[:：\s]*([^\n｜|]{4,40})", text)
         banks = [b.strip() for b in banks if bank_keyword(b)]
@@ -422,6 +680,128 @@ def parse_receipt_text(text: str) -> dict[str, Any]:
             break
 
     return fields
+
+
+# ---------- 成都银行「电子银行交易凭证」：一页可打印多张 ----------
+
+_BOCD_VOUCHER_TITLE = "成都银行电子银行交易凭证"
+_BOCD_VOUCHER_LABELS = ("打印日期", "交易类型", "付款方账户", "收款方账户", "付款方户名", "收款方户名",
+                        "开户行", "交易金额", "发起渠道", "参考号", "交易日期", "摘要")
+# 表格左侧竖排的「付 / 款 / 方」「收 / 款 / 方」和二维码占位行，找值时要跳过（当标签看待）
+_BOCD_VOUCHER_NOISE = {"付", "款", "方", "收", "码", "二维码:", "二维码："}
+
+
+def _bocd_voucher_is_label(line: str) -> bool:
+    return line in _BOCD_VOUCHER_NOISE or any(line.startswith(label) for label in _BOCD_VOUCHER_LABELS)
+
+
+def _bocd_voucher_value(lines: list[str], label: str, occurrence: int = 0) -> str:
+    """取凭证块里某个标签的值。
+
+    PyMuPDF 文字层是逐格输出：「标签一行、值一行」（同一格的「交易类型    汇兑往账」
+    才会同行）。值缺失时标签的下一行直接是别的标签 → 返回空。
+    """
+    seen = 0
+    for idx, raw in enumerate(lines):
+        line = raw.strip()
+        if not line or not line.startswith(label):
+            continue
+        rest = line[len(label):].strip(" \t:：")
+        value = rest
+        if not value:
+            for nxt in lines[idx + 1: idx + 5]:
+                cand = nxt.strip()
+                if not cand:
+                    continue
+                if _bocd_voucher_is_label(cand):
+                    break
+                value = cand
+                break
+        if seen == occurrence:
+            return value
+        seen += 1
+    return ""
+
+
+def _parse_bocd_voucher(block: str) -> dict[str, Any]:
+    """解析一张成都银行电子银行交易凭证（一块文字层）。"""
+    lines = block.splitlines()
+    fields: dict[str, Any] = {
+        "receipt_no": "",
+        "receipt_date": "",
+        "payer_name": "",
+        "payee_name": "",
+        "payer_account": "",
+        "payee_account": "",
+        "payer_bank": "",
+        "payee_bank": "",
+        "issuing_bank": "成都银行",
+        "amount": None,
+        "txn_ref": "",
+        "summary": "",
+        "bank_hint": "成都银行",
+        "voucher_type": _bocd_voucher_value(lines, "交易类型"),
+        "print_date": _date_from_line(_bocd_voucher_value(lines, "打印日期")),
+        "parse_source": "text-layer",
+    }
+    amount_text = _bocd_voucher_value(lines, "交易金额").replace(" ", "")
+    fields["amount"] = _norm_amount(amount_text)
+    if fields["amount"] is None:
+        upper = re.search(r"人民币\s*([零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整]+)", block)
+        if upper:
+            fields["amount"] = upper_amount_to_number(upper.group(1))
+    fields["receipt_date"] = _date_from_line(_bocd_voucher_value(lines, "交易日期"))
+    fields["txn_ref"] = _bocd_voucher_value(lines, "参考号")
+    fields["summary"] = _bocd_voucher_value(lines, "摘要")
+    fields["payer_account"] = re.sub(r"\s+", "", _bocd_voucher_value(lines, "付款方账户"))
+    fields["payee_account"] = re.sub(r"\s+", "", _bocd_voucher_value(lines, "收款方账户"))
+    fields["payer_name"] = _bocd_voucher_value(lines, "付款方户名")
+    fields["payee_name"] = _bocd_voucher_value(lines, "收款方户名")
+    fields["payer_bank"] = _bocd_voucher_value(lines, "开户行", 0)
+    fields["payee_bank"] = _bocd_voucher_value(lines, "开户行", 1)
+    return fields
+
+
+def parse_bocd_vouchers(text: str) -> list[dict[str, Any]]:
+    """把「成都银行电子银行交易凭证」文字层按标题切块，逐张解析字段。
+
+    实测（2026-12-18 成都银行 1021300000767203）：一页 PDF 打印 2 张凭证（共 2 页 4 张，
+    对应 4 笔流水）。通用解析按「一页一张」把整页当一张回单，金额读空、户名/开户行串行，
+    4 笔流水一张都对不上。这里一张凭证 → 一条回单。
+    """
+    parts = str(text or "").split(_BOCD_VOUCHER_TITLE)
+    blocks = [part for part in parts[1:] if part.strip()]
+    if not blocks:
+        return []
+    vouchers: list[dict[str, Any]] = []
+    for index, block in enumerate(blocks, start=1):
+        fields = _parse_bocd_voucher(block)
+        fields["voucher_index"] = index
+        fields["voucher_count"] = len(blocks)
+        vouchers.append(fields)
+    return vouchers
+
+
+def extract_pdf_vouchers(path: Path) -> list[dict[str, Any]] | None:
+    """一页多张回单（成都银行电子银行交易凭证）→ 按凭证块拆出的多份 fields。
+
+    不是这种版式（或不含可识别凭证）返回 None，调用方回退到通用 PDF 解析。
+    """
+    try:
+        import fitz
+        doc = fitz.open(str(path))
+        try:
+            text_layer = "\n".join(page.get_text() for page in doc)
+        finally:
+            doc.close()
+    except Exception:
+        return None
+    if _BOCD_VOUCHER_TITLE not in text_layer:
+        return None
+    vouchers = parse_bocd_vouchers(text_layer)
+    if vouchers and any(v.get("amount") is not None or v.get("txn_ref") for v in vouchers):
+        return vouchers
+    return None
 
 
 # ---------- OCR ----------
@@ -684,7 +1064,7 @@ def parse_receipt_ocr_items(items: list[dict[str, Any]]) -> dict[str, Any]:
         "summary": "", "bank_hint": "",
     }
     rows = [_row_cells(r) for r in _group_rows(items)]
-    row_texts = [unicodedata.normalize('NFKC', " ".join(c["text"] for c in r)) for r in rows]
+    row_texts = [unicodedata.normalize("NFKC", " ".join(c["text"] for c in r)) for r in rows]
     full_text = "\n".join(row_texts)
 
     payer_x1, payee_x0, boundary = _column_anchors(rows)
@@ -975,8 +1355,32 @@ except Exception:
 
 # ---------- PDF 主流程 ----------
 
+def _fields_score(fields: dict[str, Any] | None) -> int:
+    """识别质量打分：用于在文字层 / Word 重排 / OCR 之间选最好的那份。"""
+    if not fields:
+        return -1
+    score = 0
+    if fields.get("amount") is not None:
+        score += 2
+    if fields.get("payer_name"):
+        score += 1
+    if fields.get("payee_name"):
+        score += 1
+    if fields.get("receipt_no") or fields.get("txn_ref"):
+        score += 1
+    if fields.get("receipt_date"):
+        score += 1
+    return score
+
+
 def _fields_good(fields: dict[str, Any] | None) -> bool:
-    """关键字段是否足以认定识别成功（金额 + 户名/单号 至少其二）。"""
+    """关键字段是否足以认定识别成功。
+
+    v1.6.2 放宽：手续费类回单只有一个当事人（收款方就是出单银行，PDF 里没有
+    「收款人名称」字段），旧规则要求 payer+payee 齐全，导致中国银行「客户付费回单」
+    的文字层明明读出了金额/日期/户名/回单号，却被判失败后交给 OCR，最终 unparsed。
+    改为「金额 + 单号 + 任一侧户名」即算成功。
+    """
     if not fields:
         return False
     score = 0
@@ -984,6 +1388,8 @@ def _fields_good(fields: dict[str, Any] | None) -> bool:
         score += 1
     if fields.get("payer_name") and fields.get("payee_name"):
         score += 2
+    elif fields.get("payer_name") or fields.get("payee_name"):
+        score += 1
     if fields.get("receipt_no") or fields.get("txn_ref"):
         score += 1
     return score >= 3
@@ -1017,6 +1423,24 @@ def _pdf_render_ocr(path: Path, zoom: float = 3.0) -> dict[str, Any] | None:
                 fields["parse_source"] = f"ocr-{engine}"
                 return fields
 
+            def keep(fields: dict[str, Any] | None) -> dict[str, Any] | None:
+                """记录当前最好的一份。放宽 _fields_good 后，内嵌小图（logo/水印）
+                也可能凑够分数，不能一命中就返回——那样会丢掉只有整页渲染才读到的回单号。"""
+                nonlocal best
+                if fields is None:
+                    return None
+                if best is None or _fields_score(fields) > _fields_score(best):
+                    best = fields
+                elif not (best.get("receipt_no") or best.get("txn_ref")) and (
+                        fields.get("receipt_no") or fields.get("txn_ref")):
+                    best = {**best, "receipt_no": fields.get("receipt_no") or "",
+                            "txn_ref": fields.get("txn_ref") or best.get("txn_ref", "")}
+                # 分数够高且拿到单号 → 可以提前收工
+                if best and _fields_good(best) and (best.get("receipt_no") or best.get("txn_ref")) \
+                        and _fields_score(best) >= 5:
+                    return best
+                return None
+
             for page in doc:
                 # 内嵌原图（按显示尺寸从大到小，截图为正文、小图为 logo）
                 embedded: list[tuple[int, bytes, str]] = []
@@ -1033,19 +1457,17 @@ def _pdf_render_ocr(path: Path, zoom: float = 3.0) -> dict[str, Any] | None:
                         img_path.write_bytes(blob)
                     except OSError:
                         continue
-                    fields = try_ocr(img_path)
-                    if fields and _fields_good(fields):
-                        return fields
-                    best = best or fields
+                    done = keep(try_ocr(img_path))
+                    if done:
+                        return done
                 # 整页渲染兜底
                 try:
                     pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
                     img_path = tmp_dir / f"page_{page.number}.png"
                     pix.save(str(img_path))
-                    fields = try_ocr(img_path)
-                    if fields and _fields_good(fields):
-                        return fields
-                    best = best or fields
+                    done = keep(try_ocr(img_path))
+                    if done:
+                        return done
                 except Exception:
                     continue
             return best
@@ -1211,7 +1633,12 @@ def parse_pdf_receipt_region(page, region, lines, items=()):
 
 
 def extract_pdf_fields(path: Path) -> dict[str, Any] | None:
-    """提取 PDF 回单字段：文字层 → Word 重排 → 页面渲染 OCR。全败返回 None。"""
+    """提取 PDF 回单字段：文字层 → Word 重排 → 页面渲染 OCR，取识别质量最好的一份。
+
+    v1.6.2：旧实现是「文字层不够好就 return ocr_fields」，即使文字层已经读出
+    金额/单号，也会被质量更差的 OCR 结果覆盖（中国银行手续费回单就是这么丢的）。
+    改为各路径都打分，选分数最高的。
+    """
     # 1. 文字层
     text_layer = ""
     try:
@@ -1228,6 +1655,7 @@ def extract_pdf_fields(path: Path) -> dict[str, Any] | None:
         fields["parse_source"] = "text-layer"
         if _fields_good(fields):
             return fields
+        best = fields
         # 2. 文字层不够好 → Word 重排
         word_text = _word_pdf_text(path)
         if clean_text(word_text):
@@ -1235,11 +1663,15 @@ def extract_pdf_fields(path: Path) -> dict[str, Any] | None:
             wfields["parse_source"] = "word"
             if _fields_good(wfields):
                 return wfields
+            if _fields_score(wfields) > _fields_score(best):
+                best = wfields
         # 3. 渲染 OCR（文字层是乱码但确实存在时也会走到这）
         ocr_fields = _pdf_render_ocr(path)
-        if ocr_fields:
-            return ocr_fields
-        return fields if (fields.get("amount") is not None or fields.get("receipt_no")) else None
+        if ocr_fields and _fields_score(ocr_fields) > _fields_score(best):
+            best = ocr_fields
+        if best.get("amount") is not None or best.get("receipt_no") or best.get("txn_ref"):
+            return best
+        return None
     # 无文字层：直接渲染 OCR（Word 对纯图片 PDF 无能为力，实测乱码）
     return _pdf_render_ocr(path)
 
@@ -1250,6 +1682,16 @@ def parse_receipt_file(path: Path) -> dict[str, Any]:
     if suffix not in RECEIPT_FILE_TYPES:
         return {"parse_status": "unsupported", "fields": {}}
     if suffix == ".pdf":
+        # v1.7.8：成都银行「电子银行交易凭证」一页可打印多张 → 逐张解析（vouchers）
+        vouchers = extract_pdf_vouchers(path)
+        if vouchers:
+            has_any_key = any(
+                v.get("receipt_no") or v.get("txn_ref") or v.get("amount") is not None for v in vouchers)
+            return {
+                "parse_status": "parsed" if has_any_key else "unparsed",
+                "fields": vouchers[0],
+                "vouchers": vouchers,
+            }
         fields = extract_pdf_fields(path)
         if fields is None:
             return {"parse_status": "unparsed", "fields": {}}

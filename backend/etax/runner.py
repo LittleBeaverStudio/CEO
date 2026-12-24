@@ -19,6 +19,7 @@ import os
 import random
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -31,6 +32,7 @@ from . import config, tasks
 from .helpers import human_error, log, set_auto_mode, set_progress_hook
 from .red_refs import original_refs
 from .session import Session, browser_windows
+from .sheet_names import resolve_sheet_name
 
 STAGES = ("starting", "browser", "login_form", "need_slider",
           "logged_in", "running", "identity_selection", "done", "error", "cancelled")
@@ -41,6 +43,7 @@ _ITEM_LABELS = {
     "originals_in": "电子发票原件·取得",
     "usage": "认证发票（用途确认）",
     "filing": "纳税申报表",
+    "finreport": "财务报表",
 }
 
 
@@ -851,6 +854,11 @@ _MAX_RED_MONTHS = 6
 def _detail_rows(path: Path) -> list[dict]:
     """读税局导出的明细（发票基础信息表）为字典行。"""
     import openpyxl
+    try:
+        from ..openpyxl_compat import patch_openpyxl_filter_tolerance
+    except ImportError:
+        from openpyxl_compat import patch_openpyxl_filter_tolerance
+    patch_openpyxl_filter_tolerance()
 
     rows: list[dict] = []
     try:
@@ -859,8 +867,8 @@ def _detail_rows(path: Path) -> list[dict]:
         log(f"读取明细失败 {path.name}：{type(exc).__name__}")
         return rows
     try:
-        sheet = next((workbook[name] for name in ("发票基础信息", "信息汇总表")
-                      if name in workbook.sheetnames), None)
+        sheet_name = resolve_sheet_name(workbook.sheetnames, "发票基础信息", "信息汇总表")
+        sheet = workbook[sheet_name] if sheet_name else None
         if sheet is None:
             return rows
         values = sheet.values
@@ -1276,6 +1284,9 @@ def do_sync(job: Job, session: Session, opts: dict) -> dict:
         2.6.2：以前「明细」「原件」各自撞一次墙、各弹一次人工确认，用户得在
         窗口前反复点。现在同一次会话里最多恢复两次，且 90 秒内不重复弹：
         登录 + 进入目标企业一次做完，成功就原地重跑当前步骤。
+        2.7.0：触发恢复的是登录页时，不能拿恢复前就显示公司名的旧门户页
+        当「登录已恢复」——四川 2.6.8 日志里请求人工登录 2 秒后就判恢复，
+        实际用户没重新登录，重试仍被税局踢回登录页。
         """
         now = time.monotonic()
         if login_recovery["used"] >= 2 or now - login_recovery["at"] < 90:
@@ -1285,11 +1296,25 @@ def do_sync(job: Job, session: Session, opts: dict) -> dict:
         login_recovery["used"] += 1
         login_recovery["at"] = now
         target = getattr(exc, "page", None) or session.page or page
+        before_holders = {holder for holder in (session.page, session.portal_page) if holder is not None}
+        try:
+            target_login = bool(target is not None and not target.is_closed() and tasks._is_login_page(target))
+        except Exception:
+            target_login = False
 
         def ready(candidate):
             if not tax_id:
                 return True
-            return tasks.confirmed_enterprise_portal(candidate, company_name, tax_id)
+            if not tasks.confirmed_enterprise_portal(candidate, company_name, tax_id):
+                return False
+            if not target_login:
+                return True
+            try:
+                if candidate is target and not tasks._is_login_page(candidate):
+                    return True
+            except Exception:
+                pass
+            return candidate is not target and candidate not in before_holders
 
         log("税局登录态失效，正在请求一次人工登录（登录并进入企业后自动继续）")
         outcome = _manual_login_fallback(
@@ -1376,6 +1401,10 @@ def do_sync(job: Job, session: Session, opts: dict) -> dict:
             job.item(item_key, label, "done", f"{exc} · {cost} 秒")
         except tasks.InvoiceNoData as exc:
             # 当期确实没有开票/取得发票，不是失败；直接以中文说明并快速结束该步
+            result[item_key] = []
+            cost = max(0, int(time.time() - started))
+            job.item(item_key, label, "done", f"{exc} · {cost} 秒")
+        except tasks.FinancialReportNoData as exc:
             result[item_key] = []
             cost = max(0, int(time.time() - started))
             job.item(item_key, label, "done", f"{exc} · {cost} 秒")
@@ -1485,15 +1514,16 @@ def do_sync(job: Job, session: Session, opts: dict) -> dict:
         if prepared:
             job.item(original_key + key_suffix, label_prefix + label, "running", "已完成提交步骤，正在准备取件")
         original_jobs[original_key] = (direction, prepared, warnings, result.get(f"invoice_{suffix}{key_suffix}"))
-    def resume_filing(exc):
+    def resume_filing(exc, *, label: str = "纳税申报表", accept_query=None):
         was_silent = session.silent
         # 被判成「需要重新登录」的那个页面其实就是申报页 → 是判定错了
         # （四川 2.6.1：申报信息查询页已经打开，页头残留的「登录」链接让它
         # 被判成登录页，用户被白要求登录一次）。直接把它交回去继续。
         try:
             if exc.page is not None and not exc.page.is_closed() and (
-                    tasks.is_filing_query_page(exc.page) or tasks.is_filing_download_page(exc.page)):
-                log("「申报信息查询」页面仍在会话中，无需重新登录")
+                    tasks.is_filing_query_page(exc.page) or tasks.is_filing_download_page(exc.page)
+                    or (accept_query is not None and accept_query(exc.page))):
+                log(f"「{label}」页面仍在会话中，无需重新登录")
                 return exc.page
         except tasks.PlaywrightError:
             pass
@@ -1504,7 +1534,8 @@ def do_sync(job: Job, session: Session, opts: dict) -> dict:
             if tasks.is_portal_home(target):
                 return tasks.portal_company_evidence(target, company_name, tax_id) is not False
             return (tasks.is_filing_download_page(target)
-                    or tasks.is_filing_query_page(target))
+                    or tasks.is_filing_query_page(target)
+                    or (accept_query is not None and accept_query(target)))
 
         try:
             outcome = _manual_login_fallback(job, session, exc.page, str(exc),
@@ -1515,12 +1546,12 @@ def do_sync(job: Job, session: Session, opts: dict) -> dict:
         if outcome == "stopped":
             raise KeyboardInterrupt("用户取消")
         if outcome != "logged_in":
-            raise RuntimeError("申报表业务登录确认超时，其他已登录项目可继续")
+            raise RuntimeError(f"{label}业务登录确认超时，其他已登录项目可继续")
         if tax_id:
             home = tasks.goto_portal_home(session.page)
             if not tasks.confirmed_enterprise_portal(home, company_name, tax_id):
-                raise RuntimeError(f"重新登录后无法核验「{company_name}」身份，已停止申报表取件")
-        job.update(stage="running", message="纳税申报表：登录已确认，继续取件")
+                raise RuntimeError(f"重新登录后无法核验「{company_name}」身份，已停止{label}取件")
+        job.update(stage="running", message=f"{label}：登录已确认，继续取件")
         return session.page
 
     if original_jobs:
@@ -1598,6 +1629,14 @@ def do_sync(job: Job, session: Session, opts: dict) -> dict:
         _step("filing", "纳税申报表",
               lambda p, progress: tasks.export_tax_return_files(
                   p, d1=d1, d2=d2, on_step=progress, on_login=resume_filing))
+    if "finreport" in items:
+        def resume_finreport(exc):
+            return resume_filing(exc, label="财务报表", accept_query=tasks.is_fin_report_query_page)
+
+        _step("finreport", "财务报表",
+              lambda p, progress: tasks.export_financial_reports(
+                  p, d1=d1, d2=d2, on_step=progress, on_login=resume_finreport),
+              work_page=False)
     return result
 
 
@@ -1749,6 +1788,60 @@ def _finish_cancelled(job: Job) -> int:
     return 2
 
 
+def _exit_for_system_close(job: Job, reason: str) -> None:
+    """系统要关闭/更新应用时，把当前任务落到终态并结束整棵进程树。
+
+    在后台线程里执行（窗口过程不能阻塞）：先写 state.json，再 taskkill /T，
+    连同 Playwright 驱动（位于包目录内，会占用 MSIX 包文件）和自动化浏览器一起结束。
+    """
+    has_files = any((job._data.get("result") or {}).values())
+    if has_files:
+        job.update(stage="done", need_input=None,
+                   message="应用更新或系统关闭，已下载的文件会继续入库")
+    else:
+        job.update(stage="cancelled", need_input=None,
+                   message="应用更新或系统关闭，同步已中断，请重新开始")
+    try:
+        subprocess.Popen(
+            ["taskkill", "/PID", str(os.getpid()), "/T", "/F"],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            close_fds=True,
+        )
+    except Exception:
+        pass
+    time.sleep(1.0)
+    os._exit(0)
+
+
+def _start_lifecycle_watcher(job: Job) -> None:
+    """应用更新（MSIX quiesce）/注销/关机时，采集子进程也要在宽限期内退出。
+
+    子进程是 windowed 的同一 exe，原本没有任何顶层窗口，收不到系统关闭通知，
+    会被强制结束并记为 Application Hang（Quiesce）。挂一个隐藏窗口监听即可。
+    """
+    try:
+        from ..win_lifecycle import LifecycleWindow
+    except Exception:
+        try:
+            # 开发态 `python -m etax.runner` 以顶层包 etax 运行（cwd=backend），
+            # 相对导入会越界；把项目根目录放进 sys.path 再按 backend.win_lifecycle 导入。
+            _root = str(Path(__file__).resolve().parent.parent.parent)
+            if _root not in sys.path:
+                sys.path.insert(0, _root)
+            from backend.win_lifecycle import LifecycleWindow  # type: ignore[no-redef]
+        except Exception:
+            return
+
+    def on_close(reason: str) -> None:
+        threading.Thread(target=_exit_for_system_close, args=(job, reason),
+                         daemon=True, name="etax-quiesce-exit").start()
+
+    try:
+        LifecycleWindow(on_close, name="etax-lifecycle-window").start()
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     # 子进程的 stdout 是文件，Python 默认块缓冲，崩溃时日志会整段丢失
     for stream in (sys.stdout, sys.stderr):
@@ -1766,6 +1859,7 @@ def main(argv: list[str] | None = None) -> int:
     job_dir = Path(args.job)
     job = Job(job_dir)
     _start_heartbeat(job)
+    _start_lifecycle_watcher(job)
     opts = {}
     if args.opts:
         try:

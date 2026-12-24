@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""申报表 PDF 解析与勾稽体检引擎（v1.3.5 对齐「小河狸发票助手 2.6.4」）。
+"""申报表 PDF 解析与勾稽体检引擎（v1.4.6 对齐「小河狸发票助手 2.7.1」）。
 
 设计原则（总纲）：
 1. 解构，不写死——勾稽公式从表内"栏次"列解析（"20=15-16"印在表上），
@@ -32,6 +32,15 @@ UNKNOWN_FORM = "unknown"
 
 _FORM_MATCHERS: list[tuple[str, list[str]]] = [
     # (form_code, 依次尝试的正则；命中任一即可。对前 3 行文本逐行匹配)
+    # 财务报表报送（财务报表报送与信息采集）：第 1 行报表名，第 2 行「会企01表 / 会小企01表」。
+    # 小企业在前（会小企01 不含 会企01，但仍按短前缀优先更稳）。
+    ("fs_bs_small", [r"资产负债表.*会小企01", r"会小企01.*资产负债表"]),
+    ("fs_is_small", [r"利润表.*会小企02", r"会小企02.*利润表"]),
+    ("fs_cf_small", [r"现金流量表.*会小企03", r"会小企03.*现金流量表"]),
+    ("fs_bs_general", [r"资产负债表.*会企01", r"会企01.*资产负债表"]),
+    ("fs_is_general", [r"利润表.*会企02", r"会企02.*利润表"]),
+    ("fs_cf_general", [r"现金流量表.*会企03", r"会企03.*现金流量表"]),
+    ("fs_eq_general", [r"所有者权益.*会企04", r"会企04.*所有者权益"]),
     # 增值税"试行"版（2026 年起湖北等地先行）：主表栏次是 0A00/0B01/0C02 编码，
     # 标题不含"（一般纳税人适用）"，必须排在老版主表之前，否则整页落进 unknown。
     ("vat_trial_info", [r"增值税及附加税费申报表业务信息表"]),
@@ -40,6 +49,11 @@ _FORM_MATCHERS: list[tuple[str, list[str]]] = [
     # 非增值税类申报表：标题唯一，直接按标题认，别再落进 unknown（原文留存）
     ("disability_fund_main", [r"残疾人就业保障金(?:缴费)?申报表"]),
     ("property_behaviour_tax_main", [r"财产和行为税纳税申报表"]),
+    # 增值税预缴（建筑服务/销售不动产/出租不动产异地预缴）与城镇土地使用税独立申报表。
+    # 预缴附列资料的标题包含「预缴表」，必须排在主表之前，否则会被主表抢走。
+    ("vat_prepay_surtax", [r"增值税(?:及附加税费)?预缴(?:税)?款?表附列资料"]),
+    ("vat_prepay_main", [r"增值税及附加税费预缴表", r"增值税预缴税款表"]),
+    ("land_use_tax_main", [r"城镇土地使用税纳税申报表"]),
     ("cit_annual_main", [r"A100000"]),
     ("cit_prepay_main", [r"A200000"]),
     # 企业所得税其他附表（A105000/A105080/A106000/A201020…）：必须排在上面两个主表之后，
@@ -75,6 +89,17 @@ _FORM_TITLES = {
     "vat_general_appendix5": "增值税及附加税费申报表附列资料（五）（附加税费情况表）",
     "disability_fund_main": "残疾人就业保障金缴费申报表",
     "property_behaviour_tax_main": "财产和行为税纳税申报表",
+    "vat_prepay_main": "增值税及附加税费预缴表",
+    "vat_prepay_surtax": "增值税及附加税费预缴表附列资料（附加税费情况表）",
+    "land_use_tax_main": "城镇土地使用税纳税申报表",
+    # 财务报表报送（季度 / 年度，按所属期区分）
+    "fs_bs_general": "资产负债表（企业会计准则·一般企业）",
+    "fs_is_general": "利润表（企业会计准则·一般企业）",
+    "fs_cf_general": "现金流量表（企业会计准则·一般企业）",
+    "fs_eq_general": "所有者权益变动表（企业会计准则·一般企业）",
+    "fs_bs_small": "资产负债表（小企业会计准则）",
+    "fs_is_small": "利润表（小企业会计准则）",
+    "fs_cf_small": "现金流量表（小企业会计准则）",
     UNKNOWN_FORM: "未识别页面（原文留存）",
 }
 
@@ -280,20 +305,412 @@ def _extract_property_behaviour_tax(rows: list[list[Any]]) -> dict[str, Any]:
             continue
         tax_type = cells[1] if len(cells) > 1 else ""
         item = cells[2] if len(cells) > 2 else ""
+        # 合计行：有的版式第 1 列是「合计」，有的第 1 列是序号、第 2 列（税种）是「合计」。
+        # 统一把 row_key 归一为「合计」，否则取应补（退）总额时会找不到合计行、
+        # 把明细行和合计行一起相加（曾出现 318,261.47 算成 636,522.94）。
+        is_total = first == "合计" or tax_type == "合计"
+        if is_total and not tax_type:
+            tax_type = "合计"
         if not tax_type:
             continue
-        label = tax_type if not item or item == "-" else f"{tax_type}·{item}"
+        label = "合计" if is_total else (tax_type if not item or item == "-" else f"{tax_type}·{item}")
         values: dict[str, tuple[float | None, str]] = {}
         for index, key in enumerate((f"c{i}" for i in range(1, 11)), start=1):
             raw = cells[index] if index < len(cells) else ""
             number = parse_number(raw[:-1]) if raw.endswith("%") else parse_number(raw)
             values[key] = (number, raw)
         out["data_rows"].append({
-            "row_key": first,
+            "row_key": "合计" if is_total else first,
             "label": label,
             "values": values,
             "bianci": first,
         })
+    return out
+
+
+# 增值税及附加税费预缴表（主表）
+_PREPAY_MAIN_COLS = {"c1": "销售额", "c2": "扣除金额", "c3": "预征率", "c4": "预征税额"}
+_PREPAY_SURTAX_COLS = {
+    "c1": "计税（费）依据", "c2": "税（费）率(%)", "c3": "本期应纳税（费）额",
+    "c4": "减免性质代码", "c5": "减免税（费）额", "c6": "减征比例(%)",
+    "c7": "减征额", "c8": "本期实际预缴税（费）额",
+}
+_PREPAY_SURTAX_SHOW = ("c1", "c2", "c3", "c5", "c6", "c7", "c8")
+_PREPAY_SURTAX_NAMES = {
+    "城市维护建设税": "城市维护建设税", "教育费附加": "教育费附加",
+    "地方教育附加": "地方教育附加", "地方教育费附加": "地方教育附加", "合计": "合计",
+}
+# 城镇土地使用税（独立申报表）
+_LAND_USE_COLS = {
+    "c1": "本期应纳税额", "c2": "本期减免税额", "c3": "本期增值税小规模纳税人减征额",
+    "c4": "本期已缴税额", "c5": "本期应补（退）税额",
+}
+
+
+def _extract_vat_prepay_main(rows: list[list[Any]]) -> dict[str, Any]:
+    """增值税及附加税费预缴表：预征项目（建筑服务/销售不动产/出租不动产/…）× 4 列，末行「合计」。
+
+    版式：预征项目和栏次 | 栏次 | 销售额(1) | 扣除金额(2) | 预征率(3) | 预征税额(4)。
+    按表头文字定位列，兼容 PDF 导出合并单元格造成的空列。
+    """
+    out: dict[str, Any] = {"data_rows": [], "col_formulas": []}
+    header_idx = None
+    for i, row in enumerate(rows[:16]):
+        cells = [_norm_header(c) for c in row]
+        if any("销售额" in c for c in cells) and any("预征税额" in c for c in cells):
+            header_idx = i
+            break
+    if header_idx is None:
+        return out
+    col_map: dict[str, int] = {}
+    for idx, cell in enumerate(rows[header_idx]):
+        h = _norm_header(cell)
+        if not h:
+            continue
+        if "销售额" in h and "c1" not in col_map:
+            col_map["c1"] = idx
+        elif "扣除金额" in h and "c2" not in col_map:
+            col_map["c2"] = idx
+        elif "预征率" in h and "c3" not in col_map:
+            col_map["c3"] = idx
+        elif "预征税额" in h and "c4" not in col_map:
+            col_map["c4"] = idx
+    if len(col_map) < 4:
+        return out
+    for row in rows[header_idx + 1:]:
+        cells = [_clean_cell(c) for c in row]
+        if not cells or not any(cells):
+            continue
+        name = cells[0]
+        if name == "附加税费" or name.startswith("声明") or name.startswith("经办人") or name.startswith("受理"):
+            break
+        digit_cells = [c for c in cells if re.fullmatch(r"\d{1,2}", c)]
+        numeric_vals = [
+            parse_number(cells[idx]) if idx < len(cells) and cells[idx] not in ("", "——", "—") else None
+            for key, idx in col_map.items() if key != "c3"
+        ]
+        # 表头下第二行是纯栏次号（1 2 3 4 …）：整行除空单元格外全是 1~2 位小整数，不是数据行
+        if not name and len(digit_cells) >= 2 and all((not c) or re.fullmatch(r"\d{1,2}", c) for c in cells):
+            continue
+        bianci = digit_cells[0] if digit_cells else ""
+        if not name and not bianci:
+            continue
+        if not name and all(v is None for v in numeric_vals):
+            continue
+        is_total = name == "合计"
+        values: dict[str, tuple[float | None, str]] = {}
+        for key in sorted(col_map, key=lambda k: int(k[1:])):
+            idx = col_map[key]
+            raw = cells[idx] if idx < len(cells) else ""
+            number = parse_number(raw[:-1]) if raw.endswith("%") else parse_number(raw)
+            values[key] = (number, raw)
+        out["data_rows"].append({
+            "row_key": "合计" if is_total else (name or f"行{bianci}"),
+            "label": "合计" if is_total else (name or f"栏次{bianci}"),
+            "values": values,
+            "bianci": bianci,
+        })
+    return out
+
+
+def _extract_vat_prepay_surtax(rows: list[list[Any]]) -> dict[str, Any]:
+    """增值税及附加税费预缴表附列资料（附加税费情况表）。
+
+    版式：税（费）种 | 计税（费）依据(1) | 税（费）率（%）(2) | 本期应纳税（费）额(3=1×2) |
+    本期减免税（费）额（性质代码4 / 减免税额5）| 小规模六税两费减征（比例6 / 减征额7）|
+    本期实际预缴税（费）额(8=3-5-7)。行：城建税 / 教育费附加 / 地方教育附加 / 合计。
+    表头是多行合并的，从公式行往上扫并按列去重（先到先得）。
+    """
+    out: dict[str, Any] = {"data_rows": [], "col_formulas": []}
+    formula_idx = None
+    for i, row in enumerate(rows[:12]):
+        cells = [_norm_header(c) for c in row]
+        if any(re.search(r"3\s*[=＝]\s*1", c) for c in cells if c):
+            formula_idx = i
+            break
+    if formula_idx is None:
+        return out
+    col_map: dict[str, int] = {}
+    for row in reversed(rows[:formula_idx]):
+        for idx, cell in enumerate(row):
+            h = _norm_header(cell)
+            if not h:
+                continue
+            key = None
+            if "计税" in h and "依据" in h:
+                key = "c1"
+            elif h.startswith("税（费）率") or h.startswith("税率") or h.startswith("费率"):
+                key = "c2"
+            elif "本期应纳税" in h:
+                key = "c3"
+            elif "减免性质代码" in h:
+                key = "c4"
+            elif h in {"减免税（费）额", "减免税额", "减免税(费)额"}:
+                key = "c5"
+            elif "减征比例" in h:
+                key = "c6"
+            elif "减征额" in h:
+                key = "c7"
+            elif "本期实际预缴" in h:
+                key = "c8"
+            if key and key not in col_map:
+                col_map[key] = idx
+    # 核心列缺失就不取数，避免错位
+    if not {"c1", "c2", "c3", "c8"} <= set(col_map):
+        return out
+    for row in rows[formula_idx + 1:]:
+        cells = [_clean_cell(c) for c in row]
+        if not cells or not cells[0]:
+            continue
+        name = cells[0]
+        if name.startswith("声明") or name.startswith("经办人") or "纳税申报表" in name:
+            break
+        canonical = _PREPAY_SURTAX_NAMES.get(name)
+        if not canonical:
+            continue
+        values: dict[str, tuple[float | None, str]] = {}
+        for key in sorted(col_map, key=lambda k: int(k[1:])):
+            idx = col_map[key]
+            raw = cells[idx] if idx < len(cells) else ""
+            number = parse_number(raw[:-1]) if raw.endswith("%") else parse_number(raw)
+            values[key] = (number, raw)
+        out["data_rows"].append({
+            "row_key": canonical,
+            "label": canonical,
+            "values": values,
+            "bianci": "",
+        })
+    return out
+
+
+def _extract_land_use_tax(rows: list[list[Any]]) -> dict[str, Any]:
+    """城镇土地使用税纳税申报表：一行一宗土地，末行「合计」。
+
+    版式：土地编号 | 宗地的地号 | 土地等级 | 税额标准 | 土地总面积 | 所属期起/止 |
+    本期应纳税额 | 本期减免税额 | 本期增值税小规模纳税人减征额 | 本期已缴税额 | 本期应补（退）税额。
+    空白模板在土地编号列印「*」、数值空；填了数的行才入 metrics。
+    """
+    out: dict[str, Any] = {"data_rows": [], "col_formulas": []}
+    header_idx = None
+    for i, row in enumerate(rows[:16]):
+        cells = [_norm_header(c) for c in row]
+        if any("土地编号" in c for c in cells) and any("本期应纳" in c for c in cells):
+            header_idx = i
+            break
+    if header_idx is None:
+        return out
+    land_idx = None
+    level_idx = None
+    col_map: dict[str, int] = {}
+    for idx, cell in enumerate(rows[header_idx]):
+        h = _norm_header(cell)
+        if not h:
+            continue
+        if "土地编号" in h and land_idx is None:
+            land_idx = idx
+        elif "土地等级" in h and level_idx is None:
+            level_idx = idx
+        elif "本期减免" in h and "c2" not in col_map:
+            col_map["c2"] = idx
+        elif "减征额" in h and "c3" not in col_map:
+            col_map["c3"] = idx
+        elif "本期应纳" in h and "c1" not in col_map:
+            col_map["c1"] = idx
+        elif "已缴" in h and "c4" not in col_map:
+            col_map["c4"] = idx
+        elif "应补" in h and "c5" not in col_map:
+            col_map["c5"] = idx
+    if len(col_map) < 5 or land_idx is None:
+        return out
+    seq = 0
+    for row in rows[header_idx + 1:]:
+        cells = [_clean_cell(c) for c in row]
+        if not cells or not any(cells):
+            continue
+        joined = "".join(cells[:3])
+        if "声明" in joined or "经办人" in joined or "受理" in joined:
+            break
+        land_no = cells[land_idx] if land_idx < len(cells) else ""
+        level = cells[level_idx] if level_idx is not None and level_idx < len(cells) else ""
+        values: dict[str, tuple[float | None, str]] = {}
+        for key, idx in col_map.items():
+            raw = cells[idx] if idx < len(cells) else ""
+            values[key] = (parse_number(raw), raw)
+        is_total = land_no == "合计" or "合计" in cells[: min(3, len(cells))]
+        if not is_total:
+            has_value = any(num is not None for num, _ in values.values())
+            if land_no in ("", "*", "——", "—") and not has_value:
+                continue
+        seq += 1
+        has_land_no = land_no not in ("", "*", "——", "—")
+        label = "合计" if is_total else (land_no if has_land_no else f"土地{seq}")
+        if not is_total and level and level not in ("*", "-", "——"):
+            label = f"{label}·{level}"
+        out["data_rows"].append({
+            "row_key": "合计" if is_total else (land_no if has_land_no else f"行{seq}"),
+            "label": label,
+            "values": values,
+            "bianci": "",
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 财务报表报送（会企 01/02/03/04 表、会小企 01/02/03 表）
+# 与申报表同一原则：按标签解析，不写死行号；表内左右双栏的资产负债表拆成统一行。
+# ---------------------------------------------------------------------------
+
+_FS_ROW_PREFIX_RE = re.compile(r"^(?:[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[）)]|\d+[．.、])")
+_FS_SIGN_SUFFIX_RE = re.compile(r"（(?:亏损|净亏损|亏损总额|损失|净损失)[^（）]*填列）$")
+_FS_VALUE_HEADERS = {
+    "期末余额": "end",
+    "年末余额": "end",
+    "年初余额": "begin",
+    "期初余额": "begin",
+    "上年年末余额": "begin",
+    "上年年末数": "begin",
+    "本期金额": "current",
+    "本年金额": "current",
+    "上期金额": "prev",
+    "上年金额": "prev",
+    "上年同期金额": "prev",
+    "上年同期累计金额": "prev",
+    "上年累计金额": "prev",
+    "本月金额": "current",
+    "本年累计金额": "ytd",
+    "本年累计数": "ytd",
+    "本年累计": "ytd",
+}
+
+
+def _fs_display_label(raw: Any) -> str:
+    """展示用标签：去空白/换行，统一全角括号（只影响显示，原文 rows 仍按原样留存）。"""
+    text = re.sub(r"[\s\u3000]+", "", str(raw or ""))
+    return text.replace("(", "（").replace(")", "）")
+
+
+def _fs_label_key(raw: Any) -> str:
+    """指标匹配用标签键：去空白/序号/「减：加：其中：」前缀/「亏损…填列」说明。"""
+    text = _fs_display_label(raw)
+    text = _FS_ROW_PREFIX_RE.sub("", text)
+    text = re.sub(r"^(?:减|加|其中)[：:]", "", text)
+    text = _FS_SIGN_SUFFIX_RE.sub("", text)
+    return text
+
+
+def _fs_unique_key(seen: dict[str, int], key: str) -> str:
+    n = seen.get(key, 0) + 1
+    seen[key] = n
+    return key if n == 1 else f"{key}#{n}"
+
+
+def _extract_fs_balance_sheet(rows: list[list[Any]]) -> dict[str, Any]:
+    """资产负债表（会企01 / 会小企01）：左右两栏并排，每栏「项目 + [行次] + 期末余额 + 年初(上年年末)余额」。"""
+    out: dict[str, Any] = {"data_rows": [], "col_formulas": []}
+    header_idx = None
+    for i, row in enumerate(rows[:10]):
+        cells = [_norm_header(c) for c in row]
+        if any(c == "资产" for c in cells) and any("负债和所有者权益" in c for c in cells):
+            header_idx = i
+            break
+    if header_idx is None:
+        return out
+    header = [_norm_header(c) for c in rows[header_idx]]
+    left_idx = header.index("资产")
+    right_idx = next(i for i, c in enumerate(header) if "负债和所有者权益" in c)
+
+    def value_cols(start: int, stop: int) -> tuple[dict[int, str], int | None]:
+        cols: dict[int, str] = {}
+        row_no_idx = None
+        for j in range(start + 1, min(stop, start + 5, len(header))):
+            cell = header[j]
+            if cell == "行次":
+                row_no_idx = j
+            elif cell in _FS_VALUE_HEADERS:
+                cols[j] = _FS_VALUE_HEADERS[cell]
+        return cols, row_no_idx
+
+    lcols, lrow_no = value_cols(left_idx, right_idx)
+    rcols, rrow_no = value_cols(right_idx, len(header))
+    if not lcols and not rcols:
+        return out
+    seen: dict[str, int] = {}
+    for row in rows[header_idx + 1:]:
+        for label_idx, cols, row_no_idx, side in ((left_idx, lcols, lrow_no, "资产"),
+                                                   (right_idx, rcols, rrow_no, "负债和所有者权益")):
+            if label_idx >= len(row):
+                continue
+            display = _fs_display_label(row[label_idx])
+            if not display or display.endswith("："):
+                continue  # 「流动资产：」「所有者权益（或股东权益）：」等分节行
+            key = _fs_label_key(row[label_idx])
+            if not key:
+                continue
+            values: dict[str, tuple[float | None, str]] = {}
+            for idx, col_key in cols.items():
+                raw = _clean_cell(row[idx]) if idx < len(row) else ""
+                values[col_key] = (parse_number(raw), raw)
+            if all(v[0] is None for v in values.values()):
+                continue
+            item: dict[str, Any] = {
+                "row_key": _fs_unique_key(seen, key),
+                "label": display,
+                "side": side,
+                "values": values,
+            }
+            if row_no_idx is not None and row_no_idx < len(row):
+                row_no = _clean_cell(row[row_no_idx])
+                if row_no:
+                    item["row_no"] = row_no
+            out["data_rows"].append(item)
+    return out
+
+
+def _extract_fs_flat(rows: list[list[Any]]) -> dict[str, Any]:
+    """利润表 / 现金流量表（单栏）：表头「项目 [行次] 本期金额/本月金额 …」。"""
+    out: dict[str, Any] = {"data_rows": [], "col_formulas": []}
+    header_idx = None
+    label_idx = 0
+    col_map: dict[int, str] = {}
+    row_no_idx: int | None = None
+    for i, row in enumerate(rows[:12]):
+        cells = [_norm_header(c) for c in row]
+        if "项目" not in cells:
+            continue
+        cm = {j: _FS_VALUE_HEADERS[c] for j, c in enumerate(cells) if c in _FS_VALUE_HEADERS}
+        if not cm:
+            continue
+        header_idx, label_idx, col_map = i, cells.index("项目"), cm
+        row_no_idx = cells.index("行次") if "行次" in cells else None
+        break
+    if header_idx is None:
+        return out
+    seen: dict[str, int] = {}
+    for row in rows[header_idx + 1:]:
+        if label_idx >= len(row):
+            continue
+        display = _fs_display_label(row[label_idx])
+        if not display:
+            continue
+        key = _fs_label_key(row[label_idx])
+        if not key:
+            continue
+        values: dict[str, tuple[float | None, str]] = {}
+        for idx, col_key in col_map.items():
+            raw = _clean_cell(row[idx]) if idx < len(row) else ""
+            values[col_key] = (parse_number(raw), raw)
+        if all(v[0] is None for v in values.values()):
+            continue  # 「七、每股收益：」「一、经营活动产生的现金流量：」等无金额分节行
+        item: dict[str, Any] = {
+            "row_key": _fs_unique_key(seen, key),
+            "label": display,
+            "values": values,
+        }
+        if row_no_idx is not None and row_no_idx < len(row):
+            row_no = _clean_cell(row[row_no_idx])
+            if row_no:
+                item["row_no"] = row_no
+        out["data_rows"].append(item)
     return out
 
 
@@ -317,6 +734,16 @@ def extract_page_data(rows: list[list[Any]], form_code: str) -> dict[str, Any]:
         return _extract_disability_fund(rows)
     if form_code == "property_behaviour_tax_main":
         return _extract_property_behaviour_tax(rows)
+    if form_code == "vat_prepay_main":
+        return _extract_vat_prepay_main(rows)
+    if form_code == "vat_prepay_surtax":
+        return _extract_vat_prepay_surtax(rows)
+    if form_code == "land_use_tax_main":
+        return _extract_land_use_tax(rows)
+    if form_code in {"fs_bs_general", "fs_bs_small"}:
+        return _extract_fs_balance_sheet(rows)
+    if form_code in {"fs_is_general", "fs_is_small", "fs_cf_general", "fs_cf_small"}:
+        return _extract_fs_flat(rows)
 
     bianci_idx = _bianci_column(rows)
     col_map = _value_columns_from_headers(rows)
@@ -568,13 +995,16 @@ def _extract_cit_prepay(rows: list[list[Any]]) -> dict[str, Any]:
 # 抬头信息（税号/属期/填表日期/纳税人名称）
 # ---------------------------------------------------------------------------
 
-_TAX_NO_RE = re.compile(r"(?:纳税|缴费)人识别号[（(]统一社会信用代码[）)][：:]\s*([0-9A-Z]{15,20})")
+_TAX_NO_RE = re.compile(r"(?:纳税|缴费)人识别号(?:[（(]统一社会信用代码[）)])?[：:]\s*([0-9A-Z]{15,20})")
+# 财务报表报送 PDF 不印"纳税人名称"，抬头是「编制单位：XXX公司」
+_COMPILER_RE = re.compile(r"编制单位[：:]\s*([^\s\u3000]+)")
 # 顺序敏感：'期间'必须在'期'之前，否则'间：'被吞进捕获组
 _PERIOD_RE = re.compile(r"税款所属(?:期间|时间|期|款)[：:]?(.*)")
 _DATE_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 # 简版/年报导出件常用 ISO 格式：'税款所属期间：2024-01-01 至 2024-12-31'
 _ISO_DATE_RE = re.compile(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
-_FILLED_RE = re.compile(r"填表日期[：:]\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+# 申报表印「填表日期：2026年7月7日」，财务报表报送印「报送日期：2026-10-19」
+_FILLED_RE = re.compile(r"(?:填表日期|报送日期)[：:]\s*(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})")
 
 
 def _parse_period(text: str) -> dict[str, str]:
@@ -656,6 +1086,11 @@ def extract_header(full_text: str, filename: str = "") -> dict[str, str]:
     if m:
         info["tax_no"] = m.group(1)
     taxpayer_name = _extract_taxpayer_name(full_text)
+    if not taxpayer_name:
+        # 财务报表报送 PDF 抬头是「编制单位：XXX公司」，与「纳税人名称」等价
+        mc = _COMPILER_RE.search(full_text)
+        if mc:
+            taxpayer_name = mc.group(1)
     if taxpayer_name:
         info["taxpayer_name"] = taxpayer_name
     info.update(_parse_period(full_text))
@@ -712,6 +1147,9 @@ def run_checks(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         data_rows: list[dict[str, Any]] = parsed.get("data_rows") or []
         if not data_rows:
             continue
+
+        def _val(dr: dict[str, Any], key: str) -> float | None:
+            return (dr.get("values", {}).get(key) or (None, ""))[0]
 
         # A. 主表栏次公式：'20=15-16' 仅对"本期数"列校验。
         # 本年累计列不适用公式口径（官方表格中该列大量为'——'，且行如"上期留抵"累计=0），
@@ -783,6 +1221,165 @@ def run_checks(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 else:
                     add(f"cit_row{dr['row_key']}", "info", f"行{dr['row_key']}（{dr['label']}）公式差异待确认：{expr}", _make_detail(expr, round(expected, 2), actual, round(actual - expected, 2), note="部分行次存在法定例外，请结合申报表原文确认"), form=form_code)
 
+        # E. 财产和行为税纳税申报表（含土地增值税预征等税目）：
+        #    明细行「应纳税额 = 计税依据 × 税率」「应补（退）= 应纳税额 - 减免税额 - 已缴税额」，
+        #    「合计」行 = 各明细行之和。合计行不参与明细求和，避免重复计算。
+        if form_code == "property_behaviour_tax_main":
+            total_row = next(
+                (dr for dr in data_rows
+                 if dr.get("row_key") == "合计" or "合计" in _clean_cell(dr.get("label"))),
+                None,
+            )
+            detail_rows = [dr for dr in data_rows if dr is not total_row]
+            for dr in detail_rows:
+                base, rate, tax = _val(dr, "c5"), _val(dr, "c6"), _val(dr, "c7")
+                # 税率列统一是小数（0.015 / 0.0003）；若版式写成百分数（1.5）则跳过，避免误报
+                if base is not None and rate is not None and tax is not None and 0 < rate < 1:
+                    expected = round(base * rate, 2)
+                    diff = round(abs(expected - tax), 2)
+                    rule = f"property_tax_{dr['row_key']}"
+                    if diff <= CHECK_TOLERANCE:
+                        add(rule, "pass", f"{dr['label']}：应纳税额 = 计税依据 × 税率", _make_detail("c7=c5×c6", expected, tax, diff), form=form_code)
+                    else:
+                        add(rule, "alert", f"{dr['label']}：应纳税额与计税依据 × 税率不符", _make_detail("c7=c5×c6", expected, tax, round(tax - expected, 2)), form=form_code)
+                reduction, paid, due = _val(dr, "c8"), _val(dr, "c9"), _val(dr, "c10")
+                if None not in (tax, reduction, paid, due):
+                    expected_due = round(tax - reduction - paid, 2)
+                    diff = round(abs(expected_due - due), 2)
+                    rule = f"property_due_{dr['row_key']}"
+                    if diff <= CHECK_TOLERANCE:
+                        add(rule, "pass", f"{dr['label']}：应补（退）= 应纳税额 - 减免税额 - 已缴税额", _make_detail("c10=c7-c8-c9", expected_due, due, diff), form=form_code)
+                    else:
+                        add(rule, "alert", f"{dr['label']}：应补（退）与应纳税额 - 减免 - 已缴不符", _make_detail("c10=c7-c8-c9", expected_due, due, round(due - expected_due, 2)), form=form_code)
+            if total_row is not None and detail_rows:
+                for col_key, col_label in (("c7", "应纳税额"), ("c8", "减免税额"), ("c9", "已缴税额"), ("c10", "应补（退）税额")):
+                    total_val = _val(total_row, col_key)
+                    parts = [_val(dr, col_key) for dr in detail_rows if _val(dr, col_key) is not None]
+                    if total_val is None or not parts:
+                        continue
+                    expected_total = round(sum(parts), 2)
+                    diff = round(abs(expected_total - total_val), 2)
+                    rule = f"property_total_{col_key}"
+                    if diff <= CHECK_TOLERANCE:
+                        add(rule, "pass", f"合计行{col_label} = 各明细行之和", _make_detail(f"合计{col_label}", expected_total, total_val, diff), form=form_code)
+                    else:
+                        add(rule, "alert", f"合计行{col_label}与明细行之和不符", _make_detail(f"合计{col_label}", expected_total, total_val, round(total_val - expected_total, 2)), form=form_code)
+
+        # F. 增值税及附加税费预缴表（主表）：预征税额 =（销售额 - 扣除金额）× 预征率；合计行 = 明细行之和
+        if form_code == "vat_prepay_main":
+            total_row = next((dr for dr in data_rows if dr.get("row_key") == "合计" or "合计" in _clean_cell(dr.get("label"))), None)
+            detail_rows = [dr for dr in data_rows if dr is not total_row]
+            for dr in detail_rows:
+                sales, deduction, rate, tax = _val(dr, "c1"), _val(dr, "c2"), _val(dr, "c3"), _val(dr, "c4")
+                if sales is None or rate is None or tax is None:
+                    continue
+                if 0.2 <= rate < 1:
+                    # 预征率列写成 0.2~1 之间的数时口径不确定（0.5 可能是 0.5% 也可能是 50%），跳过避免误报
+                    continue
+                factor = rate / 100 if rate >= 1 else rate
+                if not (0 < factor < 1):
+                    continue
+                expected = round((sales - (deduction or 0)) * factor, 2)
+                diff = round(abs(expected - tax), 2)
+                rule = f"vat_prepay_tax_{dr['row_key']}"
+                if diff <= CHECK_TOLERANCE:
+                    add(rule, "pass", f"{dr['label']}：预征税额 =（销售额 - 扣除金额）× 预征率", _make_detail("c4=(c1-c2)×c3", expected, tax, diff), form=form_code)
+                else:
+                    add(rule, "alert", f"{dr['label']}：预征税额与（销售额 - 扣除金额）× 预征率不符", _make_detail("c4=(c1-c2)×c3", expected, tax, round(tax - expected, 2)), form=form_code)
+            if total_row is not None and detail_rows:
+                for col_key, col_label in (("c1", "销售额"), ("c2", "扣除金额"), ("c4", "预征税额")):
+                    total_val = _val(total_row, col_key)
+                    parts = [_val(dr, col_key) for dr in detail_rows if _val(dr, col_key) is not None]
+                    if total_val is None or not parts:
+                        continue
+                    expected_total = round(sum(parts), 2)
+                    diff = round(abs(expected_total - total_val), 2)
+                    rule = f"vat_prepay_total_{col_key}"
+                    if diff <= CHECK_TOLERANCE:
+                        add(rule, "pass", f"合计行{col_label} = 各预征项目之和", _make_detail(f"合计{col_label}", expected_total, total_val, diff), form=form_code)
+                    else:
+                        add(rule, "alert", f"合计行{col_label}与各预征项目之和不符", _make_detail(f"合计{col_label}", expected_total, total_val, round(total_val - expected_total, 2)), form=form_code)
+
+        # G. 增值税及附加税费预缴表附列资料（附加税费情况表）：
+        #    应纳 = 计税依据 × 税率；减征额 =（应纳 - 减免）× 减征比例；实际预缴 = 应纳 - 减免 - 减征；合计行 = 明细行之和
+        if form_code == "vat_prepay_surtax":
+            def _pct_fraction(value: float | None) -> float | None:
+                if value is None:
+                    return None
+                return value / 100 if value >= 1 else value
+
+            total_row = next((dr for dr in data_rows if dr.get("row_key") == "合计" or "合计" in _clean_cell(dr.get("label"))), None)
+            detail_rows = [dr for dr in data_rows if dr is not total_row]
+            for dr in detail_rows:
+                basis, rate, tax = _val(dr, "c1"), _pct_fraction(_val(dr, "c2")), _val(dr, "c3")
+                if basis is not None and rate is not None and tax is not None and 0 < rate <= 1:
+                    expected = round(basis * rate, 2)
+                    diff = round(abs(expected - tax), 2)
+                    rule = f"vat_prepay_surtax_tax_{dr['row_key']}"
+                    if diff <= CHECK_TOLERANCE:
+                        add(rule, "pass", f"{dr['label']}：本期应纳税（费）额 = 计税依据 × 税率", _make_detail("c3=c1×c2", expected, tax, diff), form=form_code)
+                    else:
+                        add(rule, "alert", f"{dr['label']}：本期应纳税（费）额与计税依据 × 税率不符", _make_detail("c3=c1×c2", expected, tax, round(tax - expected, 2)), form=form_code)
+                reduction, ratio, cut, actual = _val(dr, "c5"), _pct_fraction(_val(dr, "c6")), _val(dr, "c7"), _val(dr, "c8")
+                if None not in (tax, reduction, ratio, cut):
+                    expected_cut = round((tax - reduction) * ratio, 2)
+                    diff = round(abs(expected_cut - cut), 2)
+                    rule = f"vat_prepay_surtax_cut_{dr['row_key']}"
+                    if diff <= CHECK_TOLERANCE:
+                        add(rule, "pass", f"{dr['label']}：减征额 =（应纳 - 减免）× 减征比例", _make_detail("c7=(c3-c5)×c6", expected_cut, cut, diff), form=form_code)
+                    else:
+                        add(rule, "alert", f"{dr['label']}：减征额与（应纳 - 减免）× 减征比例不符", _make_detail("c7=(c3-c5)×c6", expected_cut, cut, round(cut - expected_cut, 2)), form=form_code)
+                if None not in (tax, reduction, cut, actual):
+                    expected_actual = round(tax - reduction - cut, 2)
+                    diff = round(abs(expected_actual - actual), 2)
+                    rule = f"vat_prepay_surtax_actual_{dr['row_key']}"
+                    if diff <= CHECK_TOLERANCE:
+                        add(rule, "pass", f"{dr['label']}：本期实际预缴 = 应纳 - 减免 - 减征", _make_detail("c8=c3-c5-c7", expected_actual, actual, diff), form=form_code)
+                    else:
+                        add(rule, "alert", f"{dr['label']}：本期实际预缴与应纳 - 减免 - 减征不符", _make_detail("c8=c3-c5-c7", expected_actual, actual, round(actual - expected_actual, 2)), form=form_code)
+            if total_row is not None and detail_rows:
+                for col_key, col_label in (("c3", "本期应纳税（费）额"), ("c5", "减免税（费）额"), ("c7", "减征额"), ("c8", "本期实际预缴税（费）额")):
+                    total_val = _val(total_row, col_key)
+                    parts = [_val(dr, col_key) for dr in detail_rows if _val(dr, col_key) is not None]
+                    if total_val is None or not parts:
+                        continue
+                    expected_total = round(sum(parts), 2)
+                    diff = round(abs(expected_total - total_val), 2)
+                    rule = f"vat_prepay_surtax_total_{col_key}"
+                    if diff <= CHECK_TOLERANCE:
+                        add(rule, "pass", f"合计行{col_label} = 各税（费）种之和", _make_detail(f"合计{col_label}", expected_total, total_val, diff), form=form_code)
+                    else:
+                        add(rule, "alert", f"合计行{col_label}与各税（费）种之和不符", _make_detail(f"合计{col_label}", expected_total, total_val, round(total_val - expected_total, 2)), form=form_code)
+
+        # H. 城镇土地使用税纳税申报表：应补（退）= 应纳 - 减免 - 小规模减征 - 已缴；合计行 = 各宗土地之和
+        if form_code == "land_use_tax_main":
+            total_row = next((dr for dr in data_rows if dr.get("row_key") == "合计" or "合计" in _clean_cell(dr.get("label"))), None)
+            detail_rows = [dr for dr in data_rows if dr is not total_row]
+            for dr in detail_rows:
+                tax, reduction, small_cut, paid, due = (_val(dr, "c1"), _val(dr, "c2"), _val(dr, "c3"), _val(dr, "c4"), _val(dr, "c5"))
+                if tax is None or due is None:
+                    continue
+                expected_due = round(tax - (reduction or 0) - (small_cut or 0) - (paid or 0), 2)
+                diff = round(abs(expected_due - due), 2)
+                rule = f"land_use_due_{dr['row_key']}"
+                if diff <= CHECK_TOLERANCE:
+                    add(rule, "pass", f"{dr['label']}：应补（退）= 应纳 - 减免 - 小规模减征 - 已缴", _make_detail("c5=c1-c2-c3-c4", expected_due, due, diff), form=form_code)
+                else:
+                    add(rule, "alert", f"{dr['label']}：应补（退）与应纳 - 减免 - 小规模减征 - 已缴不符", _make_detail("c5=c1-c2-c3-c4", expected_due, due, round(due - expected_due, 2)), form=form_code)
+            if total_row is not None and detail_rows:
+                for col_key, col_label in (("c1", "本期应纳税额"), ("c2", "本期减免税额"), ("c3", "本期增值税小规模纳税人减征额"), ("c4", "本期已缴税额"), ("c5", "本期应补（退）税额")):
+                    total_val = _val(total_row, col_key)
+                    parts = [_val(dr, col_key) for dr in detail_rows if _val(dr, col_key) is not None]
+                    if total_val is None or not parts:
+                        continue
+                    expected_total = round(sum(parts), 2)
+                    diff = round(abs(expected_total - total_val), 2)
+                    rule = f"land_use_total_{col_key}"
+                    if diff <= CHECK_TOLERANCE:
+                        add(rule, "pass", f"合计行{col_label} = 各宗土地之和", _make_detail(f"合计{col_label}", expected_total, total_val, diff), form=form_code)
+                    else:
+                        add(rule, "alert", f"合计行{col_label}与各宗土地之和不符", _make_detail(f"合计{col_label}", expected_total, total_val, round(total_val - expected_total, 2)), form=form_code)
+
     # C. 跨页：附列资料二计税依据 = 主表"应纳税额合计"（按表头文字定位，不硬编码行次）
     small_main = next((p for p in pages if p.get("form_code") == "vat_small_main"), None)
     appendix2 = next((p for p in pages if p.get("form_code") == "vat_small_appendix2"), None)
@@ -803,6 +1400,71 @@ def run_checks(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     add(rule, "pass", f"{dr['label']}计税依据与主表应纳税额合计一致", _make_detail("主表应纳税额合计（两列相加）", round(main_total, 2), basis, diff), form="vat_small_appendix2")
                 else:
                     add(rule, "alert", f"{dr['label']}计税依据与主表应纳税额合计不一致", _make_detail("主表应纳税额合计（两列相加）", round(main_total, 2), basis, round(basis - main_total, 2)), form="vat_small_appendix2")
+
+    # E. 财务报表（会企 / 会小企）：表内恒等式（只校验表内可印证的简单关系）
+    def _fs_idx(page: dict[str, Any]) -> dict[str, dict[str, float | None]]:
+        idx: dict[str, dict[str, float | None]] = {}
+        for dr in (page.get("parsed") or {}).get("data_rows") or []:
+            idx[dr["row_key"]] = {k: v[0] for k, v in (dr.get("values") or {}).items()}
+        return idx
+
+    def _fs_compare(rule: str, label: str, expected: float | None, actual: float | None, form: str) -> None:
+        if expected is None or actual is None:
+            return
+        diff = round(abs(expected - actual), 2)
+        if diff <= CHECK_TOLERANCE:
+            add(rule, "pass", f"{label}：勾稽通过", _make_detail(label, round(expected, 2), round(actual, 2), diff), form=form)
+        else:
+            add(rule, "alert", f"{label}：勾稽不符", _make_detail(label, round(expected, 2), round(actual, 2), round(actual - expected, 2)), form=form)
+
+    for page in pages:
+        form_code = page.get("form_code") or UNKNOWN_FORM
+        if form_code not in {"fs_bs_general", "fs_bs_small", "fs_is_general", "fs_is_small", "fs_cf_general", "fs_cf_small"}:
+            continue
+        idx = _fs_idx(page)
+        if not idx:
+            continue
+        if form_code in {"fs_bs_general", "fs_bs_small"}:
+            def pick(names: tuple[str, ...], col: str = "end") -> float | None:
+                for name in names:
+                    val = idx.get(name, {}).get(col)
+                    if val is not None:
+                        return val
+                return None
+            total_assets = pick(("资产总计", "资产合计"))
+            total_le = pick(("负债和所有者权益（或股东权益）总计", "负债和所有者权益总计"))
+            current_assets, non_current = pick(("流动资产合计",)), pick(("非流动资产合计",))
+            liabilities = pick(("负债合计",))
+            equity = pick(("所有者权益（或股东权益）合计", "所有者权益合计", "股东权益合计"))
+            _fs_compare(f"fs_assets_eq_total_{form_code}", "资产总计 = 负债和所有者权益总计", total_le, total_assets, form_code)
+            if current_assets is not None and non_current is not None:
+                _fs_compare(f"fs_assets_split_{form_code}", "资产总计 = 流动资产合计 + 非流动资产合计", total_assets, current_assets + non_current, form_code)
+            if liabilities is not None and equity is not None:
+                _fs_compare(f"fs_liab_eq_total_{form_code}", "负债和所有者权益总计 = 负债合计 + 所有者权益合计", total_le, liabilities + equity, form_code)
+            continue
+        if form_code in {"fs_is_general", "fs_is_small"}:
+            cols = sorted({k for m in idx.values() for k in m})
+            for col in cols:
+                op = idx.get("营业利润", {}).get(col)
+                total = idx.get("利润总额", {}).get(col)
+                if op is None or total is None:
+                    continue
+                nonop_in = idx.get("营业外收入", {}).get(col) or 0.0
+                nonop_out = idx.get("营业外支出", {}).get(col) or 0.0
+                _fs_compare(f"fs_profit_eq_{form_code}_{col}", "利润总额 = 营业利润 + 营业外收入 - 营业外支出", total, op + nonop_in - nonop_out, form_code)
+            continue
+        # 现金流量表：三类活动净额 = 现金净增加额；期初 + 净增加 = 期末
+        cols = sorted({k for m in idx.values() for k in m})
+        for col in cols:
+            def cget(name: str) -> float | None:
+                return idx.get(name, {}).get(col)
+            op_cf, inv_cf, fin_cf = cget("经营活动产生的现金流量净额"), cget("投资活动产生的现金流量净额"), cget("筹资活动产生的现金流量净额")
+            net = cget("现金净增加额")
+            if None not in (op_cf, inv_cf, fin_cf, net):
+                _fs_compare(f"fs_cash_net_{form_code}_{col}", "现金净增加额 = 经营 + 投资 + 筹资净额", net, op_cf + inv_cf + fin_cf, form_code)
+            begin, end = cget("期初现金余额"), cget("期末现金余额")
+            if None not in (begin, net, end):
+                _fs_compare(f"fs_cash_roll_{form_code}_{col}", "期末现金余额 = 期初现金余额 + 现金净增加额", end, begin + net, form_code)
 
     return findings
 
@@ -932,6 +1594,8 @@ def metrics_from_page(page: dict[str, Any]) -> list[dict[str, Any]]:
                 continue  # 减免性质代码等文本列不入 metrics
             if form_code == "vat_general_appendix5" and col_key not in {"c1", "c2", "c3", "c4", "c5", "c7", "c9", "c11", "c12", "c13"}:
                 continue  # 减免性质代码列不入 metrics
+            if form_code == "vat_prepay_surtax" and col_key not in _PREPAY_SURTAX_SHOW:
+                continue  # 减免性质代码列不入 metrics
             out.append({
                 "row_key": dr["row_key"],
                 "label": dr.get("label", ""),
@@ -998,6 +1662,24 @@ _PROPERTY_BEHAVIOUR_COLS = {
 }
 _PROPERTY_BEHAVIOUR_SHOW = tuple(_PROPERTY_BEHAVIOUR_COLS)
 
+# 结构化视图里“按列字典取列 + 取列名”的表单：字典 key 即要展示的列
+_EXTRA_FORM_COLS: dict[str, dict[str, str]] = {
+    "property_behaviour_tax_main": _PROPERTY_BEHAVIOUR_COLS,
+    "vat_prepay_main": _PREPAY_MAIN_COLS,
+    "vat_prepay_surtax": {k: v for k, v in _PREPAY_SURTAX_COLS.items() if k in _PREPAY_SURTAX_SHOW},
+    "land_use_tax_main": _LAND_USE_COLS,
+}
+
+# 财务报表：每张报表的列头（与 extract 的 col_key 对应）
+_FS_COL_LABELS = {
+    "fs_bs_general": {"end": "期末余额", "begin": "上年年末余额"},
+    "fs_bs_small": {"end": "期末余额", "begin": "年初余额"},
+    "fs_is_general": {"current": "本期金额", "prev": "上期金额"},
+    "fs_is_small": {"current": "本月金额", "ytd": "本年累计金额"},
+    "fs_cf_general": {"current": "本期金额", "prev": "上期金额"},
+    "fs_cf_small": {"current": "本月金额", "ytd": "本年累计金额"},
+}
+
 
 def structured_pages(raw_pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """把入库的 raw_json（[{form_code,title,rows}]）重建为结构化视图。
@@ -1046,8 +1728,11 @@ def structured_pages(raw_pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 elif form_code == "disability_fund_main":
                     if col_key not in _DISABILITY_SHOW:
                         continue
-                elif form_code == "property_behaviour_tax_main":
-                    if col_key not in _PROPERTY_BEHAVIOUR_SHOW:
+                elif form_code in _EXTRA_FORM_COLS:
+                    if col_key not in _EXTRA_FORM_COLS[form_code]:
+                        continue
+                elif form_code.startswith("fs_"):
+                    if col_key not in _FS_COL_LABELS.get(form_code, {}):
                         continue
                 elif col_key not in _COL_LABELS:
                     continue
@@ -1060,7 +1745,8 @@ def structured_pages(raw_pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                              else _APPENDIX5_COLS.get(col_key) if form_code == "vat_general_appendix5"
                              else _TRIAL_COL_LABELS.get(col_key) if form_code == "vat_trial_main"
                              else _DISABILITY_COLS.get(col_key) if form_code == "disability_fund_main"
-                             else _PROPERTY_BEHAVIOUR_COLS.get(col_key) if form_code == "property_behaviour_tax_main"
+                             else _EXTRA_FORM_COLS.get(form_code, {}).get(col_key) if form_code in _EXTRA_FORM_COLS
+                             else _FS_COL_LABELS.get(form_code, {}).get(col_key) if form_code.startswith("fs_")
                              else _COL_LABELS.get(col_key))
                     page["columns"].append({"key": col_key, "label": label or col_key})
             page["rows"].append({
@@ -1102,6 +1788,22 @@ def _nearest_index(grid: list[float], value: float) -> int:
     return min(range(len(grid)), key=lambda i: abs(grid[i] - value))
 
 
+_NUMERIC_CELL_RE = re.compile(r"^-?[\d,]+(?:\.\d+)?%?$")
+_DATE_CELL_RE = re.compile(r"^\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?$")
+
+
+def _normalize_form_cell_text(text: str) -> str:
+    """原样渲染时的单元格文本清洗：金额/日期被 PDF 折行拆开（如 '318,\\n261.47'、'2026-07-\\n01'）
+    拼回一行再展示；普通文字单元格的换行保持原样（表头等需要多行排版）。"""
+    stripped = (text or "").strip()
+    if not stripped:
+        return ""
+    compact = re.sub(r"\s+", "", stripped)
+    if _NUMERIC_CELL_RE.fullmatch(compact) or _DATE_CELL_RE.fullmatch(compact):
+        return compact
+    return stripped
+
+
 def _page_grid(page: Any) -> dict[str, Any] | None:
     """取页面最大表格，按单元格边界推导网格 + 合并跨度 + 文字。"""
     tables = page.find_tables()
@@ -1135,7 +1837,7 @@ def _page_grid(page: Any) -> dict[str, Any] | None:
             r0, r1 = _nearest_index(ys, y0), _nearest_index(ys, y1)
             text = ""
             if ri < len(extracted) and ci < len(extracted[ri]):
-                text = (extracted[ri][ci] or "").strip()
+                text = _normalize_form_cell_text(extracted[ri][ci] or "")
             cells.append({
                 "c": c0, "cs": max(1, c1 - c0),
                 "r": r0, "rs": max(1, r1 - r0),
@@ -1186,4 +1888,15 @@ def render_form_pages(pdf_path: str | Path, form_code: str) -> list[dict[str, An
                 grid["page"] = index + 1
                 pages.append(grid)
     return pages
+
+
+def form_page_indices(pdf_path: str | Path, form_code: str) -> list[int]:
+    """归档 PDF 中属于指定表单的页序号（0 起，含无标题续页）。
+
+    单表单「原件」按这些页号从整档 PDF 里裁出该表单；合并「原件」按表单顺序拼接。
+    """
+    import pdfplumber
+
+    with pdfplumber.open(str(pdf_path)) as pdf:
+        return _form_page_indices(pdf, form_code)
 

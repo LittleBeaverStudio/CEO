@@ -1,0 +1,29 @@
+{
+   "action": {
+      "default_icon": {
+         "128": "icon-128.png",
+         "16": "icon-16.png",
+         "48": "icon-48.png"
+      }
+   },
+   "author": "CFCA",
+   "background": {
+      "service_worker": "eventPage.js"
+   },
+   "content_scripts": [ {
+      "js": [ "content.js" ],
+      "matches": [ "https://*.icbc.com.cn/*", "http://*.icbc.com.cn/*", "https://*.icbc.co.id/*", "http://*.icbc.co.id/*", "https://*.ebms.icbc/*", "http://*.ebms.icbc/*", "https://*.95588.com/*", "http://*.95588.com/*" ]
+   } ],
+   "description": "CFCA Secure Edit Control Extension Edge version",
+   "externally_connectable": {
+      "matches": [ "https://*.icbc.com.cn/*", "http://*.icbc.com.cn/*", "https://*.icbc.co.id/*", "http://*.icbc.co.id/*", "https://*.ebms.icbc/*", "http://*.ebms.icbc/*", "https://*.95588.com/*", "http://*.95588.com/*" ]
+   },
+   "host_permissions": [ "https://localhost/*" ],
+   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvA1jBX9x9XdkhIVyrPHrr/gPp0yPc9H5FcayvTwhq6aMG0uud91cZBvF5P0w38sBhOTEH0957xno6jx/RL7/6T6cnpxQG5aR5fc2Y/AqBoJVyoqKk1c0ZQFbbQmyOXs73ahqYQ8vx3nc81XoV4MYtpW7u1Necz0g4Ee2EkwdNJlAO8Q64V4+9EySepjxP4CU/jUkoH9Nf6Wxm9K/mqx631W7jCSCvzyqsBcxdlTU8Envp289Jwo+fETmkeWLx3tAepKlQjKppKDdzVk9PJ7BztvgBbPm9jluLGhZtD1grUPi1NIUeEg8z7uuYDY5iX+7PsgpiPKM6Fl6UpL18oRH0wIDAQAB",
+   "manifest_version": 3,
+   "minimum_chrome_version": "88",
+   "name": "CFCA SecEditCtlAdv.ICBC Extension",
+   "permissions": [ "nativeMessaging" ],
+   "update_url": "https://edge.microsoft.com/extensionwebstorebase/v1/crx",
+   "version": "3.3.0.1"
+}

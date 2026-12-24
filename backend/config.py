@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from pathlib import Path
 
 APP_DISPLAY_NAME = "首席执行官"
 APP_INTERNAL_NAME = "littlebeaver_ceo"
 SERVICE_NAME = "ceo-assistant"
-APP_VERSION = "1.4.5"
+APP_VERSION = "1.4.6"
 CONTRACT_MAX_MB = 100
 CONTRACT_MAX_BYTES = CONTRACT_MAX_MB * 1024 * 1024
 CONTRACT_MAX_PDF_PAGES = 150
@@ -108,3 +109,34 @@ def bootstrap_app_data() -> None:
 
 def get_log_path() -> Path:
     return get_app_home() / "logs" / "ceo_app.log"
+
+
+# ---------------------------------------------------------------------------
+# v1.4.6 网银同步（自「小河狸资金助手 1.8.7」移植）：任务目录、浏览器配置目录
+# ---------------------------------------------------------------------------
+
+def get_data_dir() -> Path:
+    return get_app_home() / "data"
+
+
+def get_bank_jobs_dir() -> Path:
+    path = get_data_dir() / "bank_jobs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_bank_profile_dir() -> Path:
+    """网银常驻浏览器配置目录（与资金助手的 bank-profile 相互独立）。"""
+    path = get_app_home() / "bank-profile"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def get_bundle_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    return Path(__file__).resolve().parent.parent

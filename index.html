@@ -480,6 +480,112 @@
     .tax-finding.alert { border-left-color:var(--danger); }
     .tax-finding .d { color:var(--muted); font-size:11px; overflow-wrap:anywhere; }
     .tax-file-btn { display:inline-flex; align-items:center; padding:6px 12px; border:1px solid var(--line); border-radius:6px; cursor:pointer; font-size:13px; }
+    /* v1.4.6 申报表归档库：申报表种类筛选 + 合并视图 / 单表单视图（对齐发票助手 2.7.1） */
+    .tax-filter-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:2px 0 6px; }
+    .tax-filter-row select { flex:0 1 300px; min-width:0; }
+    .tax-filter-row input[type=search] { flex:1 1 160px; min-width:0; }
+    .tax-row { display:flex; flex-direction:column; gap:6px; padding:9px 10px; border:1px solid var(--line); border-radius:7px; background:var(--panel-soft); color:var(--text); }
+    .tax-row:hover { border-color:var(--brand); }
+    .tax-row-top { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .tax-row-top .p { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; }
+    .tax-row-top .t { font-size:13px; font-weight:600; }
+    .tax-row-top .spacer { flex:1 1 auto; }
+    .tax-row-sub { font-size:12px; color:var(--muted); line-height:1.6; overflow-wrap:anywhere; }
+    .tax-row-ops { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+    .tax-row-ops .secondary { min-height:28px; padding:3px 10px; font-size:12px; }
+    .tax-kind-chip { display:inline-block; padding:1px 7px; border-radius:999px; font-size:11px; border:1px solid var(--line); color:var(--muted); }
+    .tax-kind-chip.vat { color:#2aa889; border-color:rgba(42,168,137,.5); }
+    .tax-kind-chip.cit { color:#5b8def; border-color:rgba(91,141,239,.5); }
+    .tax-kind-chip.fs { color:#9b6bd6; border-color:rgba(155,107,214,.5); }
+    .tax-kind-chip.fund { color:#d08b2c; border-color:rgba(208,139,44,.5); }
+    .tax-kind-chip.property { color:#c45d8a; border-color:rgba(196,93,138,.5); }
+    .tax-form-merged-head { margin: 4px 0 10px; padding: 2px 2px 8px; border-bottom: 1px solid var(--line); font-size: 13px; line-height: 1.7; }
+    .tax-form-section { margin: 0 0 18px; }
+    .tax-form-section-head { padding: 6px 2px; margin: 0 0 6px; font-weight: 700; font-size: 13px; border-bottom: 1px solid var(--line); }
+    .tax-form-page { margin: 0 auto 14px; max-width: 1200px; }
+    .tax-form-head { margin: 2px 0 5px; }
+    .tax-form-head div { font-size: 11px; line-height: 1.65; white-space: pre-wrap; }
+    .tax-form-head .tax-form-title { text-align: center; font-weight: 700; font-size: 14px; margin-bottom: 5px; }
+    .tax-form-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 11px; line-height: 1.45; }
+    .tax-form-table td { border: 1px solid rgba(128,128,128,.42); padding: 2px 4px; vertical-align: middle; word-break: break-all; white-space: pre-wrap; }
+    .tax-form-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .tax-form-table tr:first-child td { background: rgba(128,128,128,.07); }
+    .tax-form-table td.span-all { text-align: center; font-weight: 600; background: rgba(128,128,128,.07); }
+    .tax-form-table tr:first-child td.span-all { font-size: 12.5px; }
+    body.light .tax-form-table td { border-color: rgba(0,0,0,.32); }
+    .tax-form-loading, .tax-form-error { padding: 40px 16px; text-align: center; color: var(--muted); font-size: 13px; }
+    .tax-form-error { color: var(--danger); }
+    /* ===== v1.4.6 网银同步右侧抽屉（自「小河狸资金助手 1.8.7」移植，版式同税局同步抽屉） ===== */
+    .bank-drawer-mask { position:fixed; inset:0; z-index:60; background:rgba(0,0,0,.42); display:none; }
+    .bank-drawer-mask.open { display:block; }
+    .bank-drawer { position:fixed; top:0; right:0; bottom:0; width:min(560px, 96vw); z-index:61;
+      background:var(--popover); border-left:1px solid var(--line); box-shadow:var(--shadow);
+      transform:translateX(102%); transition:transform .18s ease, visibility .18s ease; visibility:hidden;
+      display:flex; flex-direction:column; }
+    .bank-drawer.open { transform:translateX(0); visibility:visible; }
+    .bank-drawer-head { padding:13px 16px; border-bottom:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; gap:10px; flex:0 0 auto; }
+    .bank-drawer-head h2 { margin:0; font-size:15px; }
+    .bank-drawer-x { width:34px; height:34px; min-width:34px; min-height:34px; padding:0; display:inline-flex; align-items:center; justify-content:center;
+      background:transparent; color:var(--muted); box-shadow:none; border:1px solid transparent; font-size:20px; font-weight:600; line-height:1; }
+    .bank-drawer-x:hover { color:var(--text); border-color:var(--line); }
+    .bank-drawer-body { padding:12px 16px 14px; overflow:auto; flex:1 1 auto; }
+    .bank-drawer-foot { padding:10px 16px; border-top:1px solid var(--line); display:flex; gap:8px; align-items:center; flex-wrap:wrap; flex:0 0 auto; }
+    .bank-drawer label { display:block; margin:0 0 6px; font-size:12px; font-weight:700; color:var(--muted); }
+    .bank-drawer input, .bank-drawer select { width:100%; box-sizing:border-box; }
+    .bank-sync-fields { display:grid; gap:12px; grid-template-columns:1.4fr 1fr; margin-bottom:12px; }
+    .bank-sync-files { display:grid; gap:8px; margin:12px 0; }
+    .bank-sync-file { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; padding:10px; border:1px solid var(--line); border-radius:8px; overflow-wrap:anywhere; }
+    .bank-sync-file > div { min-width:0; flex:1; }
+    .bank-sync-login { margin:12px 0 0; }
+    .bank-sync-login summary { cursor:pointer; }
+    .bank-log-row { display:flex; align-items:flex-start; gap:8px; margin:12px 0 0; }
+    .bank-log-row .bank-sync-login { flex:1 1 auto; min-width:0; margin:0; }
+    .bank-log-row #bankLogExport { flex:0 0 auto; }
+    #bankLogExportHint { margin-top:4px; color:var(--muted); overflow-wrap:anywhere; }
+    .bank-sync-stage { margin:12px 0; padding:12px; border:1px solid var(--line); border-radius:10px; background:rgba(127,127,127,.05); }
+    .bank-sync-stage-top { display:flex; align-items:center; gap:8px; margin-bottom:8px; }
+    .bank-sync-badge { display:inline-flex; align-items:center; gap:6px; padding:2px 10px; border-radius:999px;
+      font-size:12px; font-weight:700; border:1px solid var(--line); color:var(--muted); }
+    .bank-sync-badge.on { color:#0a7f5a; border-color:#0a7f5a55; background:#0a7f5a14; }
+    .bank-sync-badge.warn { color:#b4651a; border-color:#b4651a55; background:#b4651a14; }
+    .bank-sync-badge.bad { color:#c0392b; border-color:#c0392b55; background:#c0392b14; }
+    .bank-sync-next { margin-top:8px; color:var(--muted); }
+    #bankSyncDates { border:0; padding:0; margin:12px 0 0; min-width:0; }
+    #bankSyncDates legend { padding:0 4px 0 0; font-size:12px; font-weight:700; color:var(--muted); }
+    #bankSyncDates .bank-sync-fields { margin:8px 0; grid-template-columns:repeat(2,minmax(0,1fr)); }
+    #bankSyncDates .bank-sync-actions { margin-bottom:6px; }
+    #bankSyncSummary:empty { display:none; }
+    #bankSyncSummary { margin:12px 0; font-weight:600; }
+    #bankSyncSummary.success { color:#0a7f5a; }
+    #bankSyncSummary.pending { color:#b4651a; }
+    .bank-sync-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .linkbtn { background:none; border:none; padding:4px 2px; color:var(--muted); cursor:pointer; font-size:12px; text-decoration:underline; box-shadow:none; min-height:0; }
+    .bank-sync-actions #bankSyncPrimary, .bank-sync-actions #bankSyncIncremental { min-width:132px; display:inline-flex; align-items:center; justify-content:center; }
+    #bankProgressSec { margin:12px 0 0; padding:12px 12px 10px; border:1px solid var(--line); border-radius:10px; background:var(--panel-soft); }
+    #bankProgressSec[hidden] { display:none; }
+    .bank-progress-head { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+    .bank-progress-title { font-size:13px; font-weight:700; }
+    .bank-progress-count { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; }
+    .bank-progress-track { height:6px; margin:8px 0 10px; overflow:hidden; border-radius:999px; background:var(--line); }
+    .bank-progress-fill { height:100%; width:0; border-radius:inherit; background:var(--brand); transition:width .28s ease; }
+    .bank-progress-fill.done { background:var(--success); }
+    .bank-progress-fill.failed { background:var(--danger); }
+    .bank-steps { display:flex; flex-direction:column; gap:5px; }
+    .bank-step { display:grid; grid-template-columns:22px minmax(0,1fr); column-gap:9px; row-gap:2px; align-items:center; min-height:34px; padding:6px 8px; border:1px solid transparent; border-radius:6px; font-size:13px; }
+    .bank-step.done { background:rgba(98,211,154,.055); border-color:rgba(98,211,154,.14); }
+    .bank-step.failed { background:rgba(235,97,97,.065); border-color:rgba(235,97,97,.17); }
+    .bank-step.warning { background:rgba(204,139,32,.075); border-color:rgba(204,139,32,.24); }
+    .bank-step.running { background:rgba(240,184,79,.065); border-color:rgba(240,184,79,.2); }
+    .bank-step .ico { display:grid; place-items:center; width:20px; height:20px; border:1px solid var(--line); border-radius:50%; color:var(--muted); font-size:11px; font-weight:700; }
+    .bank-step.done .ico { color:var(--success); border-color:rgba(98,211,154,.5); }
+    .bank-step.failed .ico { color:var(--danger); border-color:rgba(235,97,97,.5); }
+    .bank-step.warning .ico { color:#96610e; border-color:rgba(204,139,32,.5); }
+    .bank-step.running .ico { color:var(--brand-2); border-color:rgba(240,184,79,.55); animation:bankPulse 1.2s ease-in-out infinite; }
+    .bank-step .detail { grid-column:2; color:var(--muted); font-size:12px; white-space:normal; overflow-wrap:anywhere; }
+    .bank-step .detail:empty { display:none; }
+    @keyframes bankPulse { 50% { opacity:.38; transform:scale(.82); } }
+    @media (max-width:530px) { .bank-sync-fields { grid-template-columns:minmax(0,1fr); } }
+    @media (prefers-reduced-motion:reduce) { .bank-drawer { transition:none; } .bank-progress-fill { transition:none; } .bank-step.running .ico { animation:none; } }
     /* v1.2.9 扩展分析卡片：与驾驶舱其他面板同一视觉语言 */
     .an-panel .toolbar h2 { margin:0; }
     .an-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:12px; }
@@ -506,7 +612,7 @@
       <!-- v1.0.5：直接引用 app.ico 本身，任务栏/快捷方式/安装包/页面全部同一份文件 -->
       <img src="/app.ico" width="38" height="38" alt="首席执行官 logo">
       <span>首席执行官</span>
-      <span class="version" id="version-pill">v1.4.5</span>
+      <span class="version" id="version-pill">v1.4.6</span>
     </div>
     <nav>
       <button class="nav-btn" data-tab="import">数据导入</button>
@@ -997,7 +1103,13 @@
 
         <div class="source-grid">
           <article class="panel source-card">
-            <div class="source-heading"><h2>资金</h2><button class="text-btn" onclick="goTab('bank-ledger')">资金台账 ↗</button></div>
+            <div class="source-heading"><h2>资金</h2>
+              <span class="source-actions">
+                <button class="text-btn" id="bankSyncBtn" type="button" title="用本机浏览器登录网银，按日期自动导出流水与回单并入库">网银同步</button>
+                <span class="source-sep" aria-hidden="true"></span>
+                <button class="text-btn" onclick="goTab('bank-ledger')">资金台账 ↗</button>
+              </span>
+            </div>
             <div class="segmented"><button class="selected" data-source="bank" data-mode="statement">银行流水</button><button data-source="bank" data-mode="receipt">银行回单</button></div>
             <label class="upload-drop" id="bankDrop" tabindex="0"><span class="upload-symbol">＋</span><strong id="bankUploadTitle">选择或拖入流水文件</strong><span id="bankUploadTypes">Excel / CSV</span><input type="file" id="bankUploadFiles" accept=".xlsx,.xls,.xlsm,.csv" multiple hidden></label>
             <div class="upload-selection" id="bankSelection" hidden></div><button id="bankUploadRun" disabled>导入资金</button>
@@ -1139,8 +1251,10 @@
               <ul>
                 <li>先新增公司并填写全称、税号，再为当前公司导入；数据按公司隔离，重复导入自动去重。</li>
                 <li>银行流水支持 Excel、CSV；回单支持 PDF、图片，与已有流水关联，不重复计入收支。</li>
+                <li>「资金 → 网银同步」用本机浏览器登录网银（中国银行 / 成都银行 / 工商银行内置自动取数，其余银行示范一次后按新日期重放），按所选日期自动下载流水与回单并入库。</li>
                 <li>发票支持税务清单、电子发票与纳税申报表（PDF）；清单保留主表、商品明细和辅助子表。</li>
-                <li>「发票 → 税局同步」用本机浏览器登录电子税务局，直接拉取发票明细、认证发票、申报表与电子发票原件。</li>
+                <li>「发票 → 税局同步」用本机浏览器登录电子税务局，直接拉取发票明细、认证发票、纳税申报表、财务报表（季报/年报）与电子发票原件。</li>
+                <li>申报表归档库内置各申报表种类的官方表单目录：选「全部表单」显示并打开整张申报表（主表 + 附表合并），选具体单表单只显示并只打开该表单；「原文留存」重复记录自动合并去重。</li>
               </ul>
             </article>
             <article class="guide-block">
@@ -1417,6 +1531,7 @@
           <label><input type="checkbox" value="invoice_in" checked> 发票明细 · 取得</label>
           <label><input type="checkbox" value="usage" checked> 认证发票（用途确认信息表）</label>
           <label><input type="checkbox" value="filing" checked> 纳税申报表</label>
+          <label><input type="checkbox" value="finreport" checked> 财务报表（季报/年报）</label>
           <label><input type="checkbox" value="originals" checked> 电子发票原件 PDF/OFD/XML<span class="etax-badge warn">较慢</span></label>
         </div>
         <div class="etax-hint" style="margin-top:8px">原件按 100 张/页批量下载，页数多时耗时较长；只要明细时可取消勾选，速度更快。明细为空会自动跳过原件。</div>
@@ -1469,6 +1584,11 @@
     <div class="etax-body">
       <div id="taxListView">
         <div class="etax-hint" id="taxListMeta">正在读取…</div>
+        <div class="tax-filter-row">
+          <select id="taxFamilySelect" aria-label="申报表种类"></select>
+          <input id="taxSearch" type="search" placeholder="关键字：属期 / 表单名 / 税号">
+          <button class="secondary" id="taxSearchBtn" type="button">查询</button>
+        </div>
         <div class="tax-list" id="taxList"></div>
       </div>
       <div id="taxDetailView" hidden>
@@ -1479,6 +1599,117 @@
     <footer>
       <label class="tax-file-btn" title="手工上传税局导出的申报表 PDF">导入 PDF<input type="file" id="taxUpload" accept=".pdf" hidden></label>
       <button class="secondary" id="taxSyncBtn" type="button">从税局同步</button>
+    </footer>
+  </aside>
+
+  <!-- ===== v1.4.6 网银同步右侧抽屉（自「小河狸资金助手 1.8.7」移植） ===== -->
+  <div class="bank-drawer-mask" id="bankSyncMask"></div>
+  <aside class="bank-drawer" id="bankSyncModal" role="dialog" aria-modal="true" aria-labelledby="bankSyncTitle" aria-hidden="true">
+    <header class="bank-drawer-head">
+      <h2 id="bankSyncTitle">网银同步</h2>
+      <button class="bank-drawer-x" type="button" id="bankSyncX" aria-label="关闭网银同步" title="关闭">×</button>
+    </header>
+    <div class="bank-drawer-body">
+      <div class="bank-sync-fields">
+        <div><label for="bankSyncAccount">目标账户</label><select id="bankSyncAccount"></select></div>
+        <div><label for="bankSyncBank">网银</label><select id="bankSyncBank">
+          <option value="boc">中国银行（内置自动取数）</option>
+          <option value="bocd">成都银行（内置自动取数）</option>
+          <option value="icbc">工商银行（内置自动取数）</option>
+          <option value="other">其他银行</option>
+        </select></div>
+      </div>
+      <div id="bankSyncCreds" hidden>
+        <div class="bank-sync-fields">
+          <div id="bankSyncCredsClientNoWrap"><label for="bankSyncClientNo">客户号</label>
+            <input id="bankSyncClientNo" type="text" autocomplete="off" placeholder="成都银行网银客户号"></div>
+          <div><label for="bankSyncUsername">用户名</label>
+            <input id="bankSyncUsername" type="text" autocomplete="off" placeholder="网银登录用户名"></div>
+          <div id="bankSyncCredsPasswordWrap"><label for="bankSyncPassword">密码</label>
+            <input id="bankSyncPassword" type="password" autocomplete="new-password" placeholder="留空表示沿用已保存的密码"></div>
+        </div>
+        <div class="bank-sync-actions">
+          <button class="secondary mini" type="button" id="bankSyncSaveCreds">保存登录信息</button>
+          <button class="secondary mini" type="button" id="bankSyncForgetCreds">清除已存</button>
+          <span class="tiny" id="bankSyncCredsState"></span>
+        </div>
+        <p class="hint" id="bankSyncCredsHint"></p>
+      </div>
+      <div id="bankSyncAddress" hidden>
+        <label for="bankSyncUrl">官方网银地址</label><input id="bankSyncUrl" type="url" placeholder="https://">
+      </div>
+      <div id="bankSyncBrowserBlock" hidden>
+        <div class="bank-sync-fields">
+          <div><label for="bankSyncBrowser">网银浏览器</label><select id="bankSyncBrowser">
+            <option value="">自动选择（优先 Edge）</option>
+            <option value="edge">Microsoft Edge</option>
+            <option value="chrome">Google Chrome</option>
+            <option value="custom">自定义路径…</option>
+          </select></div>
+        </div>
+        <div id="bankSyncBrowserPathWrap" hidden>
+          <label for="bankSyncBrowserPath">浏览器 exe 完整路径</label>
+          <input id="bankSyncBrowserPath" type="text" placeholder="例如 D:\Program Files\Google\Chrome\Application\chrome.exe" autocomplete="off">
+        </div>
+        <p class="hint" id="bankSyncBrowserHint">自动选择会优先使用本机 Edge，没有 Edge 再用 Chrome；如果本机只有 360、QQ 等 Chromium 内核浏览器，请选「自定义路径」指定它的 exe。</p>
+      </div>
+      <fieldset id="bankSyncDates">
+        <legend>同步日期</legend>
+        <div class="bank-sync-fields">
+          <div><label for="bankSyncStartDate">交易开始日期</label><input id="bankSyncStartDate" type="date"></div>
+          <div><label for="bankSyncEndDate">交易结束日期</label><input id="bankSyncEndDate" type="date"></div>
+        </div>
+        <div class="bank-sync-actions">
+          <button class="secondary mini" type="button" data-bank-preset="today">今天</button>
+          <button class="secondary mini" type="button" data-bank-preset="week">本周</button>
+          <button class="secondary mini" type="button" data-bank-preset="month">本月</button>
+          <button class="secondary mini" type="button" data-bank-preset="quarter">本季</button>
+          <button class="secondary mini" type="button" data-bank-preset="year">本年</button>
+        </div>
+      </fieldset>
+      <p class="hint" id="bankSyncHelp"></p>
+      <p class="hint" id="bankSyncRecordingHint" hidden>首次使用：登录网银后按上方所选起止日期查询并下载一次（流水和电子回单同一轮里一起下载，电子回单页也要改成同一组起止日期再查询；回单生成后记得点刷新直到出现下载），系统会自动记录并保存这套操作，以后按新日期自动执行。</p>
+
+      <div class="bank-sync-stage">
+        <div class="bank-sync-stage-top">
+          <span class="bank-sync-badge" id="bankSyncBadge">未开始</span>
+          <span class="tiny" id="bankSyncStep"></span>
+        </div>
+        <div id="bankSyncStatus" class="notice" aria-live="polite">请选择账户并打开网银</div>
+        <div class="tiny bank-sync-next" id="bankSyncNext"></div>
+        <div class="tiny bank-sync-next" id="bankSyncMemory"></div>
+      </div>
+
+      <div id="bankProgressSec" hidden>
+        <div class="bank-progress-head">
+          <div class="bank-progress-title">同步进度</div>
+          <span class="bank-progress-count" id="bankProgressCount"></span>
+        </div>
+        <div class="bank-progress-track" id="bankProgressTrack" role="progressbar" aria-label="网银同步进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="bank-progress-fill" id="bankProgressFill"></div>
+        </div>
+        <div class="bank-steps" id="bankSteps"></div>
+      </div>
+
+      <div id="bankSyncSummary" aria-live="polite"></div>
+      <div class="tiny" id="bankSyncToast" role="status" style="margin:-6px 0 8px;color:var(--muted);"></div>
+      <div class="bank-sync-files" id="bankSyncFiles"></div>
+
+      <div class="bank-log-row">
+        <details id="bankSyncLogBox" class="bank-sync-login">
+          <summary>运行日志（出问题时先看这里）</summary>
+          <pre id="bankSyncLog" class="tiny" style="max-height:220px;overflow:auto;white-space:pre-wrap;margin:8px 0 0">展开后加载…</pre>
+        </details>
+        <button class="secondary mini" type="button" id="bankLogExport" title="把这次同步的诊断日志导出成 txt（存到桌面），出问题时可发给助手分析">导出日志</button>
+      </div>
+      <div class="tiny" id="bankLogExportHint"></div>
+    </div>
+    <footer class="bank-drawer-foot bank-sync-actions">
+      <button class="linkbtn" type="button" id="bankSyncStop" hidden>结束本次同步</button>
+      <span style="flex:1"></span>
+      <button class="secondary" type="button" id="bankSyncSecondary" hidden>重新示范</button>
+      <button class="secondary" type="button" id="bankSyncIncremental" title="从该账户最后一次流水日期往前重叠 1 天同步到今天；系统已有的回单/流水不会重复下载或入账">增量同步</button>
+      <button type="button" id="bankSyncPrimary">开始同步</button>
     </footer>
   </aside>
 
@@ -4427,6 +4658,63 @@ document.getElementById("scenarioBtn").addEventListener("click", async () => {
 
 /* ================= v1.2.5 纳税申报表（数据导入页「申报文件」+ 抽屉） ================= */
 let taxFilings = [];
+let taxFormCatalog = [];
+let taxDeclarations = [];
+
+async function loadTaxCatalog() {
+  if (taxFormCatalog.length) return;
+  try {
+    const res = await api("/api/tax-filings/catalog");
+    if (res && res.success) taxFormCatalog = res.data || [];
+  } catch (e) { taxFormCatalog = []; }
+}
+
+function taxFilingName(f) {
+  const fam = taxFormCatalog.find((x) => x.family === (f.form_family || ""));
+  const hit = fam && (fam.forms || []).find((x) => x.form_code === f.form_code);
+  return (hit && hit.name) || f.form_title || f.form_code || "";
+}
+
+function buildTaxFamilyOptions(decls) {
+  const sel = document.getElementById("taxFamilySelect");
+  const prev = sel.value;
+  const present = new Set();
+  const formsByFamily = {};
+  (decls || []).forEach((d) => (d.forms || []).forEach((f) => {
+    (formsByFamily[d.form_family] = formsByFamily[d.form_family] || new Set()).add(f.form_code);
+    present.add(d.form_family);
+  }));
+  let html = '<option value="">全部税类（按申报表）</option>';
+  if (taxFormCatalog.length) {
+    html += taxFormCatalog.filter((fam) => present.has(fam.family))
+      .sort((a, b) => (a.order - b.order))
+      .map((fam) => {
+        const has = formsByFamily[fam.family] || new Set();
+        const label = escHtml(fam.label);
+        const items = (fam.forms || []).map((form) => {
+          const ok = has.has(form.form_code);
+          return `<option value="form:${fam.family}:${form.form_code}"${ok ? "" : " disabled"}>${escHtml(form.name)}${ok ? "" : "（未导入）"}</option>`;
+        }).join("");
+        return `<optgroup label="${label}"><option value="family:${fam.family}">${label}（全部表单）</option>${items}</optgroup>`;
+      }).join("");
+  } else {
+    const labels = {};
+    (decls || []).forEach((d) => { labels[d.form_family] = d.form_family_label || d.form_family; });
+    const orderOf = (fam) => ((decls || []).find((x) => x.form_family === fam) || {}).form_family_order ?? 999;
+    html += Object.keys(present).sort((a, b) => orderOf(a) - orderOf(b)).map((fam) =>
+      `<optgroup label="${escHtml(labels[fam])}"><option value="family:${fam}">${escHtml(labels[fam])}（全部表单）</option>${
+        [...formsByFamily[fam]].map((code) => `<option value="form:${fam}:${code}">${escHtml(code)}</option>`).join("")}</optgroup>`).join("");
+  }
+  sel.innerHTML = html;
+  sel.value = [...sel.options].some((o) => o.value === prev && !o.disabled) ? prev : "";
+}
+
+function taxCheckChips(cs) {
+  const s = cs || {};
+  if (s.fail) return `<span class="tax-badge bad">异常 ${s.fail}</span>`;
+  if (s.warn) return `<span class="tax-badge warn">关注 ${s.warn}</span>`;
+  return `<span class="tax-badge ok">通过 ${s.passed || 0}</span>`;
+}
 
 function openTaxFilingDrawer(filingId) {
   document.getElementById("taxMask").classList.add("open");
@@ -4449,31 +4737,158 @@ function showTaxList() {
 
 async function loadTaxFilings() {
   const meta = document.getElementById("taxListMeta");
-  const list = document.getElementById("taxList");
   meta.textContent = "正在读取…";
   try {
-    const data = await api("/api/tax-filings?" + companyIdQuery());
-    taxFilings = data.data || [];
-    if (!taxFilings.length) {
+    await loadTaxCatalog();
+    const res = await api("/api/tax-filings/declarations?" + companyIdQuery() + "&limit=500");
+    taxDeclarations = res.data || [];
+    buildTaxFamilyOptions(taxDeclarations);
+    await renderTaxArchive();
+  } catch (e) {
+    meta.textContent = "读取失败：" + e.message;
+  }
+}
+
+/* v1.4.6 申报表归档库（对齐发票助手 2.7.1）：
+   选「全部表单」/全部税类 → 只显示台账合并行（一行一张申报表，数据/原件均为整张）；
+   选具体单表单 → 只显示该表单行（原件只含该表单页，不展示其他表单）。 */
+async function renderTaxArchive() {
+  const meta = document.getElementById("taxListMeta");
+  const list = document.getElementById("taxList");
+  const val = document.getElementById("taxFamilySelect").value || "";
+  const single = /^form:([^:]+):(.+)$/.exec(val);
+  const family = val.startsWith("family:") ? val.slice(7) : (single ? single[1] : "");
+  const singleCode = single ? single[2] : "";
+  const q = (document.getElementById("taxSearch").value || "").trim();
+  const params = new URLSearchParams({ company_id: String(currentCompanyId), limit: "500" });
+  if (family) params.set("family", family);
+  if (q) params.set("q", q);
+  meta.textContent = "正在读取…";
+  try {
+    if (singleCode) {
+      params.set("form_code", singleCode);
+      const res = await api("/api/tax-filings?" + params.toString());
+      const rows = (res.data || []).slice().sort((a, b) =>
+        String(b.period_key || "").localeCompare(String(a.period_key || ""))
+        || ((a.form_family_order ?? 999) - (b.form_family_order ?? 999)));
+      list.innerHTML = rows.map((f) => `<div class="tax-row">
+        <div class="tax-row-top">
+          <span class="p">${escHtml(f.period_key)}</span>
+          <span class="tax-kind-chip ${escHtml(f.tax_kind || "other")}">${escHtml(f.tax_kind_label || "其他")}</span>
+          <span class="t">${escHtml(taxFilingName(f))}</span>
+          <span class="spacer"></span>${taxCheckChips(f.check_summary)}
+        </div>
+        <div class="tax-row-sub">${escHtml(f.period_start || "")} ~ ${escHtml(f.period_end || "")}
+          · 应补（退）税额 ${f.due_amount === null || f.due_amount === undefined ? "—" : fmtMoney(f.due_amount)} 元</div>
+        <div class="tax-row-ops">
+          <button class="secondary" type="button" onclick="openTaxDetail(${f.id})">数据</button>
+          <button class="secondary" type="button" onclick="openTaxFormFile(${f.id})">原件</button>
+          <button class="secondary" type="button" onclick="deleteTaxFiling(${f.id})">删除</button>
+        </div></div>`).join("") || '<p class="tiny">没有符合条件的表单。</p>';
+      meta.textContent = `共 ${rows.length} 张表单（单表单视图）`;
+      return;
+    }
+    const res = await api("/api/tax-filings/declarations?" + params.toString());
+    const rows = (res.data || []).slice().sort((a, b) =>
+      String(b.period_key || "").localeCompare(String(a.period_key || ""))
+      || ((a.form_family_order ?? 999) - (b.form_family_order ?? 999)));
+    if (!rows.length) {
       meta.textContent = "还没有申报表。点下方「从税局同步」，或「导入 PDF」手工上传。";
       list.innerHTML = "";
       return;
     }
-    meta.textContent = `共 ${taxFilings.length} 份；同一属期按「主表 → 附加税费 → 附表」排列`;
-    list.innerHTML = taxFilings.map((f) => {
-      const cs = f.check_summary || {};
-      const badge = cs.fail ? `<span class="tax-badge bad">异常 ${cs.fail}</span>`
-        : cs.warn ? `<span class="tax-badge warn">关注 ${cs.warn}</span>`
-        : `<span class="tax-badge ok">通过 ${cs.passed || 0}</span>`;
-      const due = f.due_amount === null || f.due_amount === undefined ? ""
-        : `<br><span class="${f.due_amount > 0 ? "due" : ""}">应补退 ${fmtMoney(f.due_amount)}</span>`;
-      return `<button class="tax-item" type="button" onclick="openTaxDetail(${f.id})">
-        <span class="p">${escHtml(f.period_key)}</span>
-        <span class="t">${escHtml(f.form_title)}</span>
-        <span class="m">${badge}${due}</span></button>`;
+    meta.textContent = `共 ${rows.length} 份申报表（合并视图）；要看单张表单请在「申报表种类」里选具体表单`;
+    list.innerHTML = rows.map((d) => {
+      const names = d.form_names || [];
+      const summary = names.slice(0, 5).join("、") + (names.length > 5 ? ` 等 ${names.length} 张` : "");
+      return `<div class="tax-row">
+        <div class="tax-row-top">
+          <span class="p">${escHtml(d.period_key)}</span>
+          <span class="tax-kind-chip ${escHtml(d.tax_kind || "other")}">${escHtml(d.tax_kind_label || "其他")}</span>
+          <span class="t">${escHtml(d.form_family_label || "")}</span>
+          <span class="spacer"></span>${taxCheckChips(d.check_summary)}
+        </div>
+        <div class="tax-row-sub">共 ${d.form_count} 张表单：${escHtml(summary)}<br>
+          ${escHtml(d.period_start || "")} ~ ${escHtml(d.period_end || "")}
+          · 应补（退）税额 ${d.due_amount === null || d.due_amount === undefined ? "—" : fmtMoney(d.due_amount)} 元</div>
+        <div class="tax-row-ops">
+          <button class="secondary" type="button" onclick="openTaxMerged(${d.id})">数据</button>
+          <button class="secondary" type="button" onclick="openTaxMergedFile(${d.id})">原件</button>
+          <button class="secondary" type="button" onclick="deleteTaxDeclaration(${d.id}, ${d.form_count})">删除</button>
+        </div></div>`;
     }).join("");
   } catch (e) {
     meta.textContent = "读取失败：" + e.message;
+  }
+}
+
+/* 按归档 PDF 的原始单元格几何还原表单页面（列宽/合并单元格与原件一致） */
+function renderTaxFormPages(pages) {
+  if (!pages || !pages.length) return '<div class="tax-form-error">该表单暂无可用的归档原件</div>';
+  return pages.map((page) => {
+    const headLines = (page.top || "").split("\n").filter((s) => s.trim());
+    const head = headLines.map((line, i) => {
+      const isTitle = i === 0 || (i === 1 && /^[（(].*[）)]$/.test(line.trim()));
+      return `<div class="${isTitle ? "tax-form-title" : ""}">${escHtml(line)}</div>`;
+    }).join("");
+    const cols = (page.widths || []).map((w) => `<col style="width:${w}%">`).join("");
+    const body = (page.rows || []).map((row) => `<tr>${row.map((cell) => {
+      const text = String(cell.t ?? "");
+      const isNum = /^-?[\d,]+(\.\d+)?%?$/.test(text.trim());
+      const span = (cell.cs > 1 ? ` colspan="${cell.cs}"` : "") + (cell.rs > 1 ? ` rowspan="${cell.rs}"` : "");
+      const spanAll = cell.cs === (page.widths || []).length ? " span-all" : "";
+      const cls = (isNum ? "num" : "") + spanAll;
+      return `<td${span}${cls ? ` class="${cls.trim()}"` : ""}>${escHtml(text)}</td>`;
+    }).join("")}</tr>`).join("");
+    return `<div class="tax-form-page">${head ? `<div class="tax-form-head">${head}</div>` : ""}`
+      + `<table class="tax-form-table"><colgroup>${cols}</colgroup><tbody>${body}</tbody></table></div>`;
+  }).join("");
+}
+
+async function openTaxMerged(declId) {
+  document.getElementById("taxListView").hidden = true;
+  const view = document.getElementById("taxDetailView");
+  const box = document.getElementById("taxDetail");
+  view.hidden = false;
+  box.innerHTML = '<p class="tiny">正在合并还原…</p>';
+  try {
+    const res = await api(`/api/tax-filings/merged-form?declaration_id=${declId}&` + companyIdQuery());
+    const d = res.data || {};
+    const groups = d.groups || [];
+    const head = `<div class="tax-form-merged-head">
+      <div><b>${escHtml(d.company_name || "")}</b> · 税款所属期 ${escHtml(d.period_key || "")}</div>
+      <div class="tiny">${escHtml(d.form_family_label || "")} · 共 ${groups.length} 张表单 / ${d.page_count || 0} 页（按主表 → 附表顺序合并展示）</div>
+    </div>`;
+    const sections = groups.map((grp, idx) => {
+      const note = grp.source === "raw"
+        ? ' <span class="tiny" style="color:var(--muted)">（归档原件缺失，按已入库原文展示）</span>' : "";
+      return `<div class="tax-form-section">
+        <div class="tax-form-section-head">${idx + 1}. ${escHtml(grp.form_name || grp.form_title || grp.form_code)}${note}</div>
+        ${renderTaxFormPages(grp.pages)}</div>`;
+    }).join("");
+    box.innerHTML = head + (sections || '<p class="tiny">没有可展示的表单页面。</p>');
+  } catch (e) {
+    box.innerHTML = `<p class="tiny">读取失败：${escHtml(e.message)}</p>`;
+  }
+}
+
+function openTaxMergedFile(declId) {
+  window.open(`/api/tax-filings/merged-file?declaration_id=${declId}&` + companyIdQuery(), "_blank");
+}
+
+function openTaxFormFile(filingId) {
+  window.open(`/api/tax-filings/${filingId}/file?` + companyIdQuery(), "_blank");
+}
+
+async function deleteTaxDeclaration(declId, formCount) {
+  if (!confirm(`删除这张申报表（含其下 ${formCount} 张表单记录）？归档原件仍保留在磁盘。`)) return;
+  try {
+    await api(`/api/tax-filings/declarations/${declId}?` + companyIdQuery(), { method: "DELETE" });
+    showTaxList();
+    await loadTaxFilings();
+    if (typeof loadInvoiceFilingHint === "function") loadInvoiceFilingHint(true);
+  } catch (e) {
+    alert("删除失败：" + e.message);
   }
 }
 
@@ -4522,7 +4937,10 @@ async function openTaxDetail(id) {
          ${passAll ? `<details style="margin-top:8px"><summary class="tiny">逐项明细（${all.length} 项）</summary><div class="tax-findings" style="margin-top:6px">${passAll}</div></details>` : ""}`
       : "";
     box.innerHTML = head + (pages || '<p class="tiny">该表单没有可结构化展示的行次，请查看归档原件。</p>') + findingBlock +
-      `<div style="margin-top:14px"><button class="secondary" type="button" onclick="deleteTaxFiling(${f.id})">删除此申报表记录</button></div>`;
+      `<div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
+        <button class="secondary" type="button" onclick="openTaxFormFile(${f.id})">查看原件 PDF</button>
+        <button class="secondary" type="button" onclick="deleteTaxFiling(${f.id})">删除此申报表记录</button>
+      </div>`;
   } catch (e) {
     box.innerHTML = `<p class="tiny">读取失败：${escHtml(e.message)}</p>`;
   }
@@ -4541,6 +4959,11 @@ async function deleteTaxFiling(id) {
 }
 
 document.getElementById("taxPanelOpen").addEventListener("click", () => openTaxFilingDrawer());
+document.getElementById("taxFamilySelect").addEventListener("change", () => { showTaxList(); renderTaxArchive(); });
+document.getElementById("taxSearchBtn").addEventListener("click", () => { showTaxList(); renderTaxArchive(); });
+document.getElementById("taxSearch").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); showTaxList(); renderTaxArchive(); }
+});
 document.getElementById("taxCloseBtn").addEventListener("click", closeTaxDrawer);
 document.getElementById("taxMask").addEventListener("click", closeTaxDrawer);
 document.getElementById("taxBackBtn").addEventListener("click", showTaxList);
@@ -4566,6 +4989,599 @@ document.getElementById("taxUpload").addEventListener("change", async (e) => {
     alert("导入失败：" + err.message);
   }
   e.target.value = "";
+});
+
+/* ================= v1.4.6 网银同步（自「小河狸资金助手 1.8.7」移植） =================
+   独立子进程 + 文件协议；主进程自动入账（流水 → 银行流水台账，回单 → 回单管理）。 */
+// 资金助手的 $ 是全局工具函数；CEO 的 $ 只在税局同步 IIFE 内定义，这里补一个顶层同名助手。
+const $ = (id) => document.getElementById(id);
+let _bankSession = null, _bankPoll = 0, _bankRefresh = 0, _bankImporting = false;
+let _bankWorkflow = null, _bankAutoResult = '', _bankStarting = false;
+
+function bankToast(text, tone){
+  const el = $('bankSyncToast');
+  if(!el) return;
+  el.textContent = text || '';
+  el.style.color = tone === 'err' ? 'var(--danger)' : tone === 'warn' ? 'var(--brand-2)' : tone === 'ok' ? 'var(--success)' : 'var(--muted)';
+}
+function bankAccountLabel(a){
+  const no = String(a.account_no || '');
+  const name = a.account_name || (a.unrecognized ? '未识别账户' : no);
+  return name + ' · 尾号' + no.slice(-4) + (a.last_date ? '（最近 ' + a.last_date + '）' : '');
+}
+function isBuiltInBank(bank){ return bank === 'boc' || bank === 'bocd' || bank === 'icbc'; }
+// 北京银行等走「示范→保存→按新日期重放」
+function isAutoBank(bank){ return isBuiltInBank(bank); }
+function sessionAutoBank(session){ return Boolean(session) && isAutoBank(session.bank); }
+
+function updateBankChoice(fetchCreds){
+  const bank = $('bankSyncBank').value;
+  const builtIn = isBuiltInBank(bank);
+  const autoBank = isAutoBank(bank);
+  $('bankSyncAddress').hidden = bank !== 'other';
+  $('bankSyncBrowserBlock').hidden = bank !== 'other';
+  $('bankSyncBrowserPathWrap').hidden = $('bankSyncBrowser').value !== 'custom';
+  $('bankSyncRecordingHint').hidden = autoBank;
+  $('bankSyncCreds').hidden = !builtIn;
+  $('bankSyncCredsClientNoWrap').hidden = bank !== 'bocd';
+  // 工行密码框是 CFCA 安全控件，填不进去也不保存，直接不显示这一格
+  $('bankSyncCredsPasswordWrap').hidden = bank === 'icbc';
+  $('bankSyncUsername').placeholder = bank === 'icbc' ? '工商银行网银卡号/用户名' : '网银登录用户名';
+  $('bankSyncCredsHint').textContent = bank === 'bocd'
+    ? '成都银行密码框是银行安全控件，只认人工输入：助手填好客户号和用户名，密码请你在网银窗口亲手输入。'
+    : (bank === 'icbc'
+      ? '工商银行密码框是 CFCA 安全控件、还有图形验证码，都只认人工输入：助手只帮你填好卡号/用户名，密码和验证码请在网银窗口亲手输入。'
+      : '中国银行的用户名和密码可由助手自动填入，图形验证码需要你手动输入。');
+  if(builtIn){ if(fetchCreds !== false) loadBankCreds(); }
+  else $('bankSyncCredsState').textContent = '';
+}
+
+let _bankCredsTicket = 0;
+async function loadBankCreds(){
+  const bank = $('bankSyncBank').value, account_id = $('bankSyncAccount').value;
+  if(!isBuiltInBank(bank) || !account_id) return;
+  const ticket = ++_bankCredsTicket;
+  try{
+    const d = (await api('/api/bank-sync', {method:'POST', body:{action:'credential_status',
+      company_id: currentCompanyId, account_id, bank, url:''}})).data;
+    if(ticket !== _bankCredsTicket) return;
+    $('bankSyncClientNo').value = d.client_no || '';
+    $('bankSyncUsername').value = d.username || '';
+    $('bankSyncPassword').value = '';
+    $('bankSyncCredsState').textContent = d.saved
+      ? (bank === 'icbc'
+        ? '已保存：' + (d.username || '') + '（密码每次手动输入）'
+        : '已保存' + (d.username ? '：' + d.username : '') + (d.has_password ? '（密码已存）' : '（密码未存）'))
+      : (d.rpa_available ? '网银 RPA 存过这家的登录信息，首次同步会自动沿用' : '尚未保存登录信息');
+  }catch(e){ if(ticket === _bankCredsTicket) $('bankSyncCredsState').textContent = e.message || '读取失败'; }
+}
+
+async function saveBankCreds(forget){
+  const bank = $('bankSyncBank').value, account_id = $('bankSyncAccount').value;
+  if(!isBuiltInBank(bank)) return;
+  if(!account_id){ bankToast('请先选择账户', 'err'); return; }
+  const body = {action: forget ? 'forget_credentials' : 'save_credentials', bank, account_id,
+    company_id: currentCompanyId, url:'',
+    client_no: $('bankSyncClientNo').value.trim(), username: $('bankSyncUsername').value.trim(),
+    password: bank === 'icbc' ? '' : $('bankSyncPassword').value};
+  if(!forget){
+    if(!body.username){ bankToast(bank === 'icbc' ? '请填写工商银行网银卡号或用户名' : '请填写网银登录用户名', 'err'); return; }
+    if(bank === 'bocd' && !body.client_no){ bankToast('请填写成都银行网银客户号', 'err'); return; }
+  }
+  if(forget && !confirm('清除后下次同步需要重新输入登录信息，确定清除吗？')) return;
+  try{
+    await api('/api/bank-sync', {method:'POST', body});
+    bankToast(forget ? '已清除登录信息' : '登录信息已保存到 Windows 凭据管理器', 'ok');
+    await loadBankCreds();
+  }catch(e){ bankToast(e.message, 'err'); }
+}
+
+function setBankDates(days){
+  const end = new Date(Date.now() + 8 * 3600000);
+  const today = end.toISOString().slice(0,10);
+  $('bankSyncEndDate').max = $('bankSyncStartDate').max = today;
+  $('bankSyncEndDate').value = today;
+  end.setUTCDate(end.getUTCDate() - days + 1);
+  $('bankSyncStartDate').value = end.toISOString().slice(0,10);
+}
+function setBankDatePreset(preset){
+  const now = new Date(Date.now() + 8 * 3600000);
+  const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  let start = new Date(end.getTime());
+  if(preset === 'week'){
+    const weekday = end.getUTCDay() || 7;
+    start.setUTCDate(end.getUTCDate() - (weekday - 1));
+  }else if(preset === 'month'){
+    start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), 1));
+  }else if(preset === 'quarter'){
+    const quarterStartMonth = Math.floor(end.getUTCMonth() / 3) * 3;
+    start = new Date(Date.UTC(end.getUTCFullYear(), quarterStartMonth, 1));
+  }else if(preset === 'year'){
+    start = new Date(Date.UTC(end.getUTCFullYear(), 0, 1));
+  }
+  const fmt = d => d.toISOString().slice(0,10);
+  $('bankSyncEndDate').max = $('bankSyncStartDate').max = fmt(end);
+  $('bankSyncStartDate').value = fmt(start);
+  $('bankSyncEndDate').value = fmt(end);
+}
+
+function restoreBankChoice(){
+  const saved = localStorage.getItem('ceo.bankSync.bank.' + $('bankSyncAccount').value);
+  let name = '';
+  try{
+    const opt = $('bankSyncAccount').selectedOptions[0];
+    name = opt ? opt.textContent || '' : '';
+  }catch(e){ name = ''; }
+  const guess = name.includes('成都银行') ? 'bocd'
+    : name.includes('工商银行') || name.includes('工行') ? 'icbc'
+    : name.includes('中国银行') ? 'boc' : 'other';
+  $('bankSyncBank').value = ['boc','bocd','icbc','other'].includes(saved) ? saved : guess;
+  $('bankSyncUrl').value = localStorage.getItem('ceo.bankSync.url.' + $('bankSyncAccount').value) || '';
+  updateBankChoice();
+  refreshBankWorkflow();
+  if($('bankSyncBank').value === 'other' && $('bankSyncModal').classList.contains('open')) updateBankBrowserUi();
+}
+
+async function refreshBankWorkflow(){
+  const options = bankSyncOptions();
+  const key = JSON.stringify([options.account_id, options.company_id, options.bank, options.url]);
+  _bankWorkflow = null;
+  if(!options.account_id || (options.bank === 'other' && !options.url)) return renderBankSync();
+  try{
+    const result = await api('/api/bank-sync', {method:'POST', body:{...options, action:'workflow_status'}});
+    const current = bankSyncOptions();
+    if(key === JSON.stringify([current.account_id, current.company_id, current.bank, current.url])){
+      _bankWorkflow = result.data;
+      renderBankSync();
+    }
+  }catch{ renderBankSync(); }
+}
+
+async function loadBankLog(){
+  const jobId = _bankSession?.id;
+  if(!jobId){ $('bankSyncLog').textContent = '（本次还没有同步任务）'; return; }
+  try{
+    const d = (await api('/api/bank-sync/log/' + encodeURIComponent(jobId))).data;
+    $('bankSyncLog').textContent = d.log || '（暂无日志）';
+  }catch(e){ $('bankSyncLog').textContent = e.message || '无法读取日志'; }
+}
+
+function bankReceiptUnmatched(auto){
+  return Math.max(0, ((auto && auto.receipt_inserted) || 0) - ((auto && auto.receipt_matched) || 0));
+}
+function bankAutoSummary(auto){
+  const parts = [];
+  if(!auto) return parts;
+  if(auto.files){
+    let text = '流水新增 ' + (auto.inserted || 0) + ' 笔';
+    if(auto.duplicated) text += '（跳过重复 ' + auto.duplicated + ' 笔）';
+    parts.push(text);
+  }
+  if(auto.receipt_files){
+    const inserted = auto.receipt_inserted || 0;
+    const dup = auto.receipt_duplicated || 0;
+    const unmatched = bankReceiptUnmatched(auto);
+    if(inserted){
+      let text = '回单新增 ' + inserted + ' 张';
+      text += unmatched ? '（' + unmatched + ' 张未匹配流水）' : '（已匹配 ' + (auto.receipt_matched || 0) + ' 张）';
+      if(dup) text += '，另有 ' + dup + ' 张重复已跳过';
+      parts.push(text);
+    }else if(dup){
+      parts.push('回单 ' + dup + ' 张已在库中（跳过）');
+    }
+  }
+  return parts;
+}
+function bankBadge(session){
+  if(!session) return ['未开始', ''];
+  if(session.state === 'failed') return ['已失败', 'bad'];
+  if(session.state === 'finished'){
+    if(session.import_progress?.running) return ['正在入账', 'on'];
+    if((session.files || []).length) return ['部分未自动写入', 'warn'];
+    const auto = session.auto_import || {};
+    if(bankReceiptUnmatched(auto) > 0) return ['已入账，回单未匹配', 'warn'];
+    return (auto.files || auto.receipt_files) ? ['已自动入账', 'on'] : ['已完成', 'on'];
+  }
+  if(session.recording) return ['示范中', 'warn'];
+  if(session.replay_status === 'paused') return ['已暂停', 'warn'];
+  if(session.state === 'downloading') return ['正在下载', 'on'];
+  if(session.state === 'starting') return ['启动中', 'on'];
+  return ['进行中', 'on'];
+}
+
+function bankNextHint(session){
+  if(!session) return '';
+  if(session.state === 'failed') return '可展开运行日志查看中断位置。';
+  if(session.state === 'finished'){
+    if(session.import_progress?.running) return '正在自动入账，不需要你点任何按钮；完成后这里会显示结果。';
+    const pending = (session.files || []).length;
+    if(pending) return '有 ' + pending + ' 个文件未通过自动核对，未写入台账，请展开下方原因核对。';
+    return '';
+  }
+  if(session.portal_retry) return '可重新加载网银，或在网银窗口刷新页面。';
+  if(session.replay_status === 'paused') return (sessionAutoBank(session)
+    ? '「已暂停」= 自动执行走到某一步没等到预期结果（比如页面没加载完、下载按钮没出现）。'
+      + '可切回网银完成提示中的步骤，再点「继续自动同步」。'
+    : '「已暂停」= 自动执行走到某一步没等到预期结果（比如日期没设上、下载按钮没出现）。'
+      + '按提示在网银里处理后点「重试当前步骤」，或回到登录后的首页重新示范。');
+  if(session.recording) return '已自动开始记录：请在网银按上方所选起止日期查询并下载流水和电子回单（电子回单页也要改成同一组日期再查询），流程会自动保存。';
+  if(session.replay_status === 'running') return '';
+  return '请在网银窗口完成登录及银行要求的验证。';
+}
+
+function bankStepIcon(status, index){
+  if(status === 'done') return '✓';
+  if(status === 'failed' || status === 'warning') return '!';
+  if(status === 'running') return '●';
+  return String(index + 1);
+}
+
+function renderBankProgress(session){
+  const phases = session?.phases || [];
+  const sec = $('bankProgressSec');
+  if(!phases.length){ sec.hidden = true; return; }
+  sec.hidden = false;
+  const total = phases.length;
+  const finished = phases.filter(p => ['done', 'warning', 'failed'].includes(p.status)).length;
+  const running = phases.some(p => p.status === 'running');
+  const failed = session.state === 'failed';
+  let percent = total ? Math.round(finished * 100 / total) : 0;
+  if(!failed && finished < total && running) percent = Math.round((finished + 0.5) * 100 / total);
+  if(!failed && finished >= total) percent = 100;
+  const fill = $('bankProgressFill');
+  fill.style.width = percent + '%';
+  fill.className = 'bank-progress-fill' + (failed ? ' failed' : (finished >= total ? ' done' : ''));
+  $('bankProgressTrack').setAttribute('aria-valuenow', String(percent));
+  $('bankProgressCount').textContent = failed
+    ? '已中断 · ' + finished + ' / ' + total
+    : (finished >= total ? '全部完成 ' + total + ' / ' + total : finished + ' / ' + total);
+  $('bankSteps').innerHTML = phases.map((p, i) =>
+    '<div class="bank-step ' + escHtml(p.status || 'pending') + '">'
+    + '<span class="ico">' + bankStepIcon(p.status, i) + '</span>'
+    + '<span>' + escHtml(p.label || '') + '</span>'
+    + '<span class="detail">' + escHtml(p.detail || '') + '</span></div>').join('');
+}
+
+function bankRefreshData(){
+  if(typeof loadBankAccounts === 'function') loadBankAccounts();
+  if(typeof loadBatches === 'function') loadBatches();
+  if(typeof loadBankLedger === 'function' && document.getElementById('tab-bank-ledger')?.classList.contains('active')) loadBankLedger();
+}
+
+async function refreshBankSync(){
+  const ticket = ++_bankRefresh;
+  const {company_id, account_id} = bankSyncOptions();
+  const scope = new URLSearchParams({company_id, account_id});
+  const session = (await api('/api/bank-sync?' + scope)).data;
+  if(ticket !== _bankRefresh) return;
+  const prev = _bankSession;
+  _bankSession = session;
+  renderBankSync();
+  const importing = Boolean(session?.import_progress?.running);
+  const wasImporting = Boolean(prev?.import_progress?.running);
+  const autoToast = (auto) => {
+    const unmatched = bankReceiptUnmatched(auto);
+    if(unmatched) return ['网银同步完成：有 ' + unmatched + ' 张回单未匹配流水，请到「回单管理」核对', 'warn'];
+    return ['网银同步完成：文件已自动入账', 'ok'];
+  };
+  if(prev && session && prev.id === session.id){
+    if(prev.state !== 'finished' && session.state === 'finished' && !importing){
+      const pending = (session.files || []).length;
+      const auto = session.auto_import || {};
+      if(!pending && (auto.files || auto.receipt_files)) bankToast(...autoToast(auto));
+      else if(pending) bankToast('网银导出完成，还有 ' + pending + ' 个文件未通过自动核对（未写入台账）', 'warn');
+    } else if(wasImporting && !importing && session.state === 'finished'){
+      const auto = session.auto_import || {};
+      if((auto.files || auto.receipt_files) && !(session.files || []).length) bankToast(...autoToast(auto));
+    }
+  }
+  const auto = session?.auto_import;
+  const autoKey = session ? [session.id, auto?.files || 0, auto?.inserted || 0, auto?.receipt_files || 0,
+    auto?.receipt_inserted || 0, auto?.receipt_matched || 0, (session.files || []).length, importing ? 1 : 0].join(':') : '';
+  if((auto?.files || auto?.receipt_files) && !importing && _bankAutoResult !== autoKey){
+    _bankAutoResult = autoKey;
+    bankRefreshData();
+  }
+  if($('bankSyncLogBox').open) loadBankLog();
+}
+
+function renderBankSync(){
+  const session = _bankSession;
+  const active = Boolean(session && !['finished', 'failed'].includes(session.state));
+  const importing = Boolean(session?.import_progress?.running);
+  if(active && String(session.company_id) === String(currentCompanyId)){
+    const options = [...$('bankSyncAccount').options];
+    const target = options.find(o => o.value === String(session.account_id || ''))
+      || options.find(o => String(session.account_tail || '') && o.value.slice(-4) === String(session.account_tail));
+    if(target) $('bankSyncAccount').value = target.value;
+    if(session.bank) $('bankSyncBank').value = session.bank;
+    if(session.bank === 'other') $('bankSyncUrl').value = session.url || $('bankSyncUrl').value;
+    updateBankChoice(false);
+  }
+  $('bankSyncStop').hidden = !active;
+  $('bankSyncAccount').disabled = $('bankSyncBank').disabled = $('bankSyncUrl').disabled = $('bankSyncDates').disabled = active;
+  $('bankSyncBrowser').disabled = $('bankSyncBrowserPath').disabled = active;
+  $('bankSyncIncremental').disabled = active;
+  $('bankSyncClientNo').disabled = $('bankSyncUsername').disabled = $('bankSyncPassword').disabled = active;
+  $('bankSyncSaveCreds').disabled = $('bankSyncForgetCreds').disabled = active;
+
+  const [badge, tone] = bankBadge(session);
+  const badgeEl = $('bankSyncBadge');
+  badgeEl.textContent = badge;
+  badgeEl.className = 'bank-sync-badge' + (tone ? ' ' + tone : '');
+  let statusText = session
+    ? (session.account_tail ? '账户尾号 ' + session.account_tail + ' · ' : '') + session.message
+    : '请选择账户并打开网银';
+  if(session && session.state === 'finished'){
+    const pending = (session.files || []).length;
+    const ip = session.import_progress || {};
+    if(ip.running) statusText += '正在自动入账（' + ip.done + ' / ' + ip.total + '），请稍候…';
+    else if(pending) statusText += '还有 ' + pending + ' 个文件未通过自动核对，未写入台账。';
+  }
+  $('bankSyncStatus').textContent = statusText;
+  $('bankSyncNext').textContent = bankNextHint(session);
+  const selectedAccount = $('bankSyncAccount').value || '';
+  const sameAccount = Boolean(session)
+    && (String(session.account_id) === selectedAccount
+        || (session.account_tail && selectedAccount.slice(-4) === String(session.account_tail)))
+    && session.bank === $('bankSyncBank').value;
+  const workflowCount = Math.max(_bankWorkflow?.count || 0, sameAccount ? session?.workflow_count || 0 : 0);
+  const bank = $('bankSyncBank').value;
+  const builtIn = isBuiltInBank(bank);
+  const autoBank = builtIn;
+  const builtInName = bank === 'bocd' ? '成都银行' : (bank === 'icbc' ? '工商银行' : '中国银行');
+  $('bankSyncHelp').textContent = builtIn
+    ? (bank === 'bocd'
+      ? '选好日期后打开成都银行网银，助手填好客户号和用户名，密码由你亲手输入；登录后自动按日期查询并导出流水和回单。'
+      : (bank === 'icbc'
+        ? '选好日期后打开工商银行企业网银，助手填好卡号/用户名，密码和图形验证码由你亲手输入；登录后自动按日期导出流水和逐笔回单截图。'
+        : '选好日期后打开中国银行网银，助手自动填入用户名密码，你只需输入图形验证码；登录后自动按日期查询并导出流水和逐笔回单。'))
+    : '';
+  const recordingNow = Boolean(session?.recording);
+  const justRecorded = session?.state === 'finished' && Boolean(session?.saved_steps) && !session?.recording_issue;
+  $('bankSyncRecordingHint').hidden = autoBank || workflowCount > 0 || recordingNow || justRecorded;
+  $('bankSyncMemory').textContent = builtIn
+    ? builtInName + '已内置自动取数流程，不需要示范。'
+    : (session?.state === 'finished' && session?.recording_issue
+      ? '这次示范未保存为自动流程。' + session.recording_issue
+      : workflowCount
+        ? (session?.state === 'finished' && !(session.files || []).length ? '' : '此账户已保存 ' + workflowCount + ' 套流程。')
+        : (sameAccount && session?.state === 'finished' && session.steps
+          ? '这次示范未保存为自动流程。请检查是否按上方日期查询并导出了含完整账号的流水。'
+          : '此账户首次使用需示范。'));
+  $('bankSyncStep').textContent = session?.recording
+    ? '已记录 ' + (session.steps || 0) + ' 步'
+    : (session?.sync_dates || []).join(' 至 ');
+
+  const primary = $('bankSyncPrimary'), secondary = $('bankSyncSecondary');
+  let action = 'start', label = autoBank || workflowCount ? '开始同步' : '打开网银并示范';
+  secondary.hidden = autoBank || (active ? session.replay_status !== 'paused' : !workflowCount);
+  secondary.dataset.action = active ? 'record' : 'demonstrate';
+  if(active){
+    if(session.replay_status === 'paused'){
+      action = 'replay'; label = autoBank ? '继续自动同步' : '重试当前步骤';
+    } else if(session.portal_retry){
+      action = 'retry_portal'; label = '重新加载网银';
+    } else {
+      action = 'focus'; label = '切到网银窗口';
+    }
+  }
+  primary.dataset.action = action;
+  primary.textContent = label;
+  primary.disabled = secondary.disabled = _bankStarting || _bankImporting || (!active && !$('bankSyncAccount').value);
+
+  renderBankProgress(session);
+
+  const auto = session?.auto_import;
+  const summaries = bankAutoSummary(auto);
+  const receiptUnmatched = bankReceiptUnmatched(auto);
+  const summaryEl = $('bankSyncSummary');
+  const allDone = session?.state === 'finished' && !importing && !(session.files || []).length
+    && summaries.length > 0 && !receiptUnmatched;
+  if(importing){
+    const ip = session.import_progress || {};
+    summaryEl.textContent = '正在自动入账 ' + ip.done + ' / ' + ip.total + ' …';
+    summaryEl.className = 'pending';
+  } else {
+    let summaryText = summaries.join(' · ');
+    if(summaryText && receiptUnmatched) summaryText += '，请到「回单管理」核对';
+    summaryEl.textContent = allDone ? '✔ 已自动入账：' + summaryText
+      : (receiptUnmatched && session?.state === 'finished' ? '! ' : '') + summaryText;
+    summaryEl.className = allDone ? 'success'
+      : (session?.state === 'finished' && ((session.files || []).length || receiptUnmatched) ? 'pending' : '');
+  }
+  const files = importing ? [] : [...(session?.files || [])].sort((a, b) => a.kind.localeCompare(b.kind) * -1);
+  $('bankSyncFiles').innerHTML = files.map(f =>
+    '<div class="bank-sync-file"><div><b>' + escHtml(f.name) + '</b><div class="tiny">'
+    + escHtml(f.error || f.review || (f.kind === 'receipt' ? '回单 · 导入后匹配流水' : f.rows + ' 笔 · ' + f.start + ' 至 ' + f.end
+      + (f.checked_account ? ' · 账号一致' : ' · 请核对账号'))) + '</div></div>'
+    + (f.review ? '<span class="tax-badge warn">未自动写入</span>' : '')
+    + '</div>').join('');
+}
+
+function resetBankLog(){
+  $('bankSyncLog').textContent = '展开后加载…';
+  $('bankLogExportHint').textContent = '';
+  $('bankSyncLogBox').open = false;
+}
+function openBankDrawer(){
+  resetBankLog();
+  bankToast('');
+  $('bankSyncMask').classList.add('open');
+  $('bankSyncModal').classList.add('open');
+  $('bankSyncModal').setAttribute('aria-hidden', 'false');
+  if($('bankSyncBank').value === 'other') updateBankBrowserUi();
+}
+function closeBankDrawer(){
+  clearTimeout(_bankPoll);
+  $('bankSyncMask').classList.remove('open');
+  $('bankSyncModal').classList.remove('open');
+  $('bankSyncModal').setAttribute('aria-hidden', 'true');
+}
+function scheduleBankPoll(){
+  clearTimeout(_bankPoll);
+  _bankPoll = setTimeout(async () => {
+    if(!$('bankSyncModal').classList.contains('open')) return;
+    if(!_bankImporting){ try{ await refreshBankSync(); }catch(e){} }
+    scheduleBankPoll();
+  }, 1200);
+}
+
+function updateBankBrowserUi(){
+  $('bankSyncBrowserPathWrap').hidden = $('bankSyncBrowser').value !== 'custom';
+  if(!$('bankSyncBrowserBlock').hidden) checkBankBrowserStatus();
+}
+let _bankBrowserTicket = 0;
+async function checkBankBrowserStatus(){
+  const ticket = ++_bankBrowserTicket;
+  const hint = $('bankSyncBrowserHint');
+  const browser = $('bankSyncBrowser').value;
+  const browserPath = $('bankSyncBrowserPath').value.trim();
+  if(browser === 'custom' && !browserPath){
+    hint.style.color = 'var(--warning)';
+    hint.textContent = '请填写浏览器 exe 的完整路径（360、QQ 等 Chromium 内核浏览器也可以试）。';
+    return;
+  }
+  try{
+    const d = (await api('/api/bank-sync', {method:'POST', body:{action:'browser_status',
+      browser, browser_path: browserPath}})).data;
+    if(ticket !== _bankBrowserTicket) return;
+    if(d.found){
+      hint.style.color = '';
+      hint.textContent = '';
+    }else{
+      hint.style.color = 'var(--warning)';
+      hint.textContent = d.error || '没有检测到可用浏览器';
+    }
+  }catch(e){
+    if(ticket === _bankBrowserTicket){
+      hint.style.color = 'var(--warning)';
+      hint.textContent = e.message || '浏览器检测失败';
+    }
+  }
+}
+
+function bankSyncOptions(){
+  const bank = $('bankSyncBank').value;
+  return {account_id:$('bankSyncAccount').value, company_id: currentCompanyId,
+    bank, url:$('bankSyncUrl').value.trim(),
+    browser: bank === 'other' ? $('bankSyncBrowser').value : '',
+    browser_path: bank === 'other' ? $('bankSyncBrowserPath').value.trim() : '',
+    start_date:$('bankSyncStartDate').value, end_date:$('bankSyncEndDate').value};
+}
+
+async function startBankSync(demonstrate, incremental){
+  if(_bankStarting) return;
+  if(!incremental && _bankSession?.files?.some(file => !file.error) && !confirm('上一轮还有未自动写入的文件。现在开始新一轮同步吗？')) return;
+  const body = {...bankSyncOptions(), action:'start', demonstrate};
+  if(incremental){ body.incremental = true; delete body.start_date; delete body.end_date; }
+  if(!body.account_id){ bankToast('请先在导入页新增银行账户', 'err'); return; }
+  if(body.bank === 'other' && body.browser === 'custom' && !body.browser_path){
+    bankToast('请填写自定义浏览器 exe 的完整路径', 'err'); return;
+  }
+  if(!incremental && (!body.start_date || !body.end_date || body.start_date > body.end_date || body.end_date > $('bankSyncEndDate').max)){
+    bankToast('请选择有效的查询起止日期', 'err'); return;
+  }
+  localStorage.setItem('ceo.bankSync.account.' + body.company_id, body.account_id);
+  localStorage.setItem('ceo.bankSync.bank.' + body.account_id, body.bank);
+  if(body.bank === 'other'){
+    localStorage.setItem('ceo.bankSync.url.' + body.account_id, body.url);
+    localStorage.setItem('ceo.bankSync.browser', body.browser || '');
+    localStorage.setItem('ceo.bankSync.browserPath', body.browser_path || '');
+  }
+  _bankStarting = true;
+  resetBankLog();
+  renderBankSync();
+  try{
+    await api('/api/bank-sync', {method:'POST', body});
+    await refreshBankSync();
+    if(incremental && _bankSession?.sync_dates?.length === 2){
+      $('bankSyncStartDate').value = _bankSession.sync_dates[0];
+      $('bankSyncEndDate').value = _bankSession.sync_dates[1];
+    }
+  }
+  catch(e){ bankToast(e.message, 'err'); }
+  finally{ _bankStarting = false; renderBankSync(); }
+}
+
+async function runBankAction(action){
+  if(action === 'start' || action === 'demonstrate') return startBankSync(action === 'demonstrate');
+  if(!action) return;
+  try{
+    await api('/api/bank-sync', {method:'POST', body:{action}});
+    await refreshBankSync();
+  }catch(e){ bankToast(e.message, 'err'); }
+}
+
+$('bankSyncBtn').onclick = async () => {
+  let rows = [];
+  try{
+    const data = await api('/api/bank/accounts?' + companyIdQuery());
+    rows = data.accounts || [];
+  }catch(e){ rows = []; }
+  $('bankSyncAccount').innerHTML = rows.map(a =>
+    '<option value="' + escHtml(a.account_no) + '">' + escHtml(bankAccountLabel(a)) + '</option>').join('');
+  const savedAcc = localStorage.getItem('ceo.bankSync.account.' + currentCompanyId);
+  if(rows.some(a => String(a.account_no) === String(savedAcc))) $('bankSyncAccount').value = savedAcc;
+  if(!$('bankSyncEndDate').value) setBankDates(7);
+  restoreBankChoice();
+  openBankDrawer();
+  try{ await refreshBankSync(); }catch(e){ bankToast(e.message, 'err'); }
+  scheduleBankPoll();
+};
+$('bankSyncX').onclick = closeBankDrawer;
+$('bankSyncMask').onclick = closeBankDrawer;
+$('bankSyncBank').onchange = () => {
+  localStorage.setItem('ceo.bankSync.bank.' + $('bankSyncAccount').value, $('bankSyncBank').value);
+  updateBankChoice();
+  refreshBankWorkflow();
+  if($('bankSyncBank').value === 'other') updateBankBrowserUi();
+};
+(function initBankBrowserChoice(){
+  const saved = localStorage.getItem('ceo.bankSync.browser') || '';
+  $('bankSyncBrowser').value = ['','edge','chrome','custom'].includes(saved) ? saved : '';
+  $('bankSyncBrowserPath').value = localStorage.getItem('ceo.bankSync.browserPath') || '';
+})();
+$('bankSyncBrowser').onchange = () => {
+  localStorage.setItem('ceo.bankSync.browser', $('bankSyncBrowser').value);
+  updateBankBrowserUi();
+};
+$('bankSyncBrowserPath').onchange = () => {
+  localStorage.setItem('ceo.bankSync.browserPath', $('bankSyncBrowserPath').value.trim());
+  if($('bankSyncBrowser').value === 'custom') checkBankBrowserStatus();
+};
+$('bankSyncAccount').onchange = restoreBankChoice;
+$('bankSyncUrl').onchange = () => { updateBankChoice(false); refreshBankWorkflow(); };
+$('bankSyncDates').onclick = e => {
+  const preset = e.target.dataset.bankPreset;
+  if(preset) setBankDatePreset(preset);
+};
+$('bankSyncLogBox').ontoggle = () => { if($('bankSyncLogBox').open) loadBankLog(); };
+$('bankLogExport').onclick = async () => {
+  const jobId = _bankSession?.id;
+  if(!jobId){ bankToast('这次还没有同步任务，没有日志可导出', 'err'); return; }
+  const btn = $('bankLogExport');
+  btn.disabled = true;
+  try{
+    const res = await api('/api/bank-sync/log/export', {method:'POST', body:{job_id: jobId}});
+    $('bankLogExportHint').textContent = '日志已保存到：' + res.data.path + '（把这个 txt 文件发给助手即可分析）';
+    bankToast('诊断日志已导出到：' + res.data.path, 'ok');
+  }catch(e){
+    $('bankLogExportHint').textContent = '';
+    bankToast('导出日志失败：' + e.message, 'err');
+  }finally{ btn.disabled = false; }
+};
+$('bankSyncSaveCreds').onclick = () => saveBankCreds(false);
+$('bankSyncForgetCreds').onclick = () => saveBankCreds(true);
+$('bankSyncPrimary').onclick = () => runBankAction($('bankSyncPrimary').dataset.action || 'start');
+$('bankSyncSecondary').onclick = () => runBankAction($('bankSyncSecondary').dataset.action || 'record');
+$('bankSyncIncremental').onclick = () => startBankSync(false, true);
+$('bankSyncStop').onclick = async () => {
+  try{ await api('/api/bank-sync', {method:'DELETE'}); await refreshBankSync(); }
+  catch(e){ bankToast(e.message, 'err'); }
+};
+document.addEventListener('keydown', (e) => {
+  if(e.key === 'Escape' && $('bankSyncModal')?.classList.contains('open')) closeBankDrawer();
 });
 
 /* ================= 启动 ================= */

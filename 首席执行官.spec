@@ -3,9 +3,9 @@ from PyInstaller.utils.hooks import collect_dynamic_libs
 from PyInstaller.utils.hooks import collect_submodules
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('D:\\python\\首席执行官\\index.html', '.'), ('D:\\python\\首席执行官\\assets', 'assets'), ('D:\\python\\首席执行官\\app.ico', '.'), ('D:\\python\\首席执行官\\backend\\word_pdf_bridge.ps1', 'backend')]
+datas = [('D:\\python\\首席执行官\\index.html', '.'), ('D:\\python\\首席执行官\\assets', 'assets'), ('D:\\python\\首席执行官\\app.ico', '.'), ('D:\\python\\首席执行官\\backend\\word_pdf_bridge.ps1', 'backend'), ('D:\\python\\首席执行官\\backend\\bank_flows\\extensions', 'backend/bank_flows/extensions')]
 binaries = []
-hiddenimports = ['onnxruntime', 'fitz', 'pypdf', 'backend', 'backend.api_server', 'openpyxl', 'xlrd', 'backend.etax.runner', 'backend.etax.tasks', 'backend.etax.helpers', 'backend.etax.session', 'pdfplumber', 'pdfminer', 'pdfminer.high_level', 'pdfminer.pdfparser', 'pdfminer.pdfdocument']
+hiddenimports = ['onnxruntime', 'fitz', 'pypdf', 'backend', 'backend.api_server', 'openpyxl', 'xlrd', 'backend.etax.runner', 'backend.etax.tasks', 'backend.etax.helpers', 'backend.etax.session', 'backend.bank_sync_runner', 'backend.bank_sync', 'backend.bank_sync_import', 'backend.bank_job', 'backend.bank_sync_boc', 'backend.bank_sync_recording', 'backend.bank_flows', 'backend.bank_flows.browser', 'backend.bank_flows.boc', 'backend.bank_flows.bocd', 'backend.bank_flows.icbc', 'win32cred', 'pywintypes', 'pdfplumber', 'pdfminer', 'pdfminer.high_level', 'pdfminer.pdfparser', 'pdfminer.pdfdocument']
 binaries += collect_dynamic_libs('onnxruntime')
 hiddenimports += collect_submodules('backend')
 hiddenimports += collect_submodules('pystray')

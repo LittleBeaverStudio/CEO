@@ -91,6 +91,7 @@ tmp_*/
 合同/
 公众号文章/
 backend/etax_bak_*/
+backend/bank_sync_bak_*/
 .claude/
 .zcode/
 /*.png
