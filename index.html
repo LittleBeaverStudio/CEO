@@ -612,7 +612,7 @@
       <!-- v1.0.5：直接引用 app.ico 本身，任务栏/快捷方式/安装包/页面全部同一份文件 -->
       <img src="/app.ico" width="38" height="38" alt="首席执行官 logo">
       <span>首席执行官</span>
-      <span class="version" id="version-pill">v1.4.6</span>
+      <span class="version" id="version-pill">v1.4.7</span>
     </div>
     <nav>
       <button class="nav-btn" data-tab="import">数据导入</button>
@@ -2474,8 +2474,17 @@ function chartTheme() {
 }
 async function api(path, options) {
   let resp;
+  // v1.4.7：传进来的 body 如果是普通对象（网银同步抽屉里的 api(..., {method:'POST', body})），
+  // 自动按 JSON 序列化并补 Content-Type——直接 fetch 会把对象转成 "[object Object]"，后端收不到 action。
+  const opts = options ? { ...options } : {};
+  if (opts.body && typeof opts.body === "object"
+      && !(opts.body instanceof FormData) && !(opts.body instanceof Blob)
+      && !(opts.body instanceof URLSearchParams) && !(opts.body instanceof ArrayBuffer)) {
+    opts.body = JSON.stringify(opts.body);
+    opts.headers = Object.assign({}, opts.headers || {}, { "Content-Type": "application/json" });
+  }
   try {
-    resp = await fetch(path, options);
+    resp = await fetch(path, opts);
   } catch (e) {
     setConnBadge(true);
     throw new Error("本地服务未运行（可能已被关闭）。请关闭本窗口，重新双击「首席执行官」启动应用后再试，数据不会丢。");

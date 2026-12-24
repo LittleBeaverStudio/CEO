@@ -332,7 +332,7 @@ class V146Tests(unittest.TestCase):
         self.assertEqual(state['state'], 'failed')
 
     def test_version_and_launcher_child_mode(self):
-        self.assertEqual(APP_VERSION, '1.4.6')
+        self.assertEqual(APP_VERSION, '1.4.7')
         from backend import bank_job as bj
         cmd, cwd = bj._build_command(Path(TEMP))
         self.assertEqual(cmd[1:3], ['-m', 'backend.bank_sync_runner'])

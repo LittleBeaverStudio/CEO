@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "首席执行官"
-APP_VERSION = "1.4.6"
+APP_VERSION = "1.4.7"
 ENTRY = "desktop_launcher.py"
 BUILD_DIR = ROOT / "build"
 VERSION_FILE = BUILD_DIR / "version_info.txt"

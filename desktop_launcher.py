@@ -9,6 +9,9 @@
 - v1.0.2：显示名去掉「小河狸」；首次启动自动迁移旧数据目录（小河狸首席执行官 → 首席执行官）
 - v1.0.4：打包为窗口化程序（无控制台黑窗）；windowed 下 stdout/stderr 重定向到
   %LOCALAPPDATA%\\首席执行官\\logs\\launcher.log，子进程一律 CREATE_NO_WINDOW
+- v1.4.7（对齐资金助手 1.8.8）：接入 backend.win_lifecycle——隐藏顶层窗口接收系统
+  关闭/结束会话/商店更新 quiesce 通知，托盘窗口补关闭类消息处理，统一退出入口带
+  2 秒强退兜底，不再被系统强杀记成 Application Hang（Hang Type: Quiesce）
 """
 from __future__ import annotations
 
@@ -28,6 +31,8 @@ from urllib.request import Request, urlopen
 
 from werkzeug.serving import make_server
 
+from backend.win_lifecycle import LifecycleWindow, install_tray_close_handlers
+
 
 APP_DISPLAY_NAME = "首席执行官"
 LEGACY_APP_DISPLAY_NAME = "小河狸首席执行官"
@@ -36,6 +41,11 @@ SERVICE_NAME = "ceo-assistant"
 SERVER_START_TIMEOUT_SECONDS = 15.0
 DEFAULT_PORT = 8878
 PORT_SCAN_ATTEMPTS = 20
+# v1.4.7（对齐资金助手 1.8.8）：系统要求关闭（商店更新 quiesce / 注销 / 关机）后的
+# 强制退出时限。商店更新只给几秒宽限期，超时会被强杀并记成 Application Hang
+# （Hang Type: Quiesce）；正常退出流程（停托盘 → 停服务）不到 1 秒，这里留足余量
+# 并确保 2 秒内一定结束。
+FORCE_EXIT_SECONDS = 2.0
 
 
 def get_bundle_dir() -> Path:
@@ -272,6 +282,9 @@ def start_tray_icon(on_open, on_quit):
                 pystray.MenuItem("退出程序", lambda *_: on_quit()),
             ),
         )
+        # v1.4.7（对齐资金助手 1.8.8）：pystray 的托盘窗口过程会把未登记的窗口消息一律
+        # 返回 0，等于拒绝结束会话（挡住商店更新/关机）；补上关闭类消息的处理。
+        install_tray_close_handlers(icon, on_quit)
         threading.Thread(target=icon.run, daemon=True).start()
         _tray_ok = True
         return icon
@@ -490,9 +503,17 @@ def main() -> None:
             self.local_url = f"http://127.0.0.1:{SERVER_PORT}/"
             self._shutdown_lock = threading.Lock()
             self._stopped = False
+            self._exit_lock = threading.Lock()
+            self._exit_requested = False
             self.tray_icon = None
+            self.lifecycle: LifecycleWindow | None = None
 
         def start(self) -> None:
+            # v1.4.7（对齐资金助手 1.8.8）：先挂上系统关闭类消息的监听（隐藏顶层窗口），
+            # 再起服务：启动/运行/退出任一阶段收到商店更新 quiesce、注销或关机通知都能
+            # 及时退出，不再被系统强杀记成 Application Hang。
+            self.lifecycle = LifecycleWindow(lambda reason: self.request_exit(f"system:{reason}"))
+            self.lifecycle.start()
             self.server.start()
             self.wait_until_ready()
             # v1.0.6：窗口由 main 决定壳（WebView2 优先，失败回退 Edge），这里只挂托盘
@@ -501,8 +522,25 @@ def main() -> None:
                 on_quit=self.quit_from_tray,
             )
 
-        def quit_from_tray(self) -> None:
-            """从托盘退出：移除图标并结束进程。"""
+        def request_exit(self, reason: str = "") -> None:
+            """v1.4.7：统一退出入口（托盘退出、系统结束会话/商店更新 quiesce 都走这里）。
+
+            绝不能阻塞调用方：窗口过程/托盘回调还要马上返回给系统。这里只做一次性登记，
+            把「停托盘 → 停服务 → 退出」放到后台线程；另起兜底计时线程，
+            FORCE_EXIT_SECONDS 后无论停没停干净都强制结束，保证在系统宽限期内退出。
+            """
+            with self._exit_lock:
+                if self._exit_requested:
+                    return
+                self._exit_requested = True
+            threading.Thread(target=self._graceful_exit, daemon=True, name="graceful-exit").start()
+            threading.Thread(target=self._force_exit, daemon=True, name="force-exit").start()
+
+        def _force_exit(self) -> None:
+            time.sleep(FORCE_EXIT_SECONDS)
+            os._exit(0)
+
+        def _graceful_exit(self) -> None:
             if self.tray_icon is not None:
                 try:
                     self.tray_icon.stop()
@@ -510,6 +548,10 @@ def main() -> None:
                     pass
             self.shutdown()
             os._exit(0)
+
+        def quit_from_tray(self) -> None:
+            """从托盘退出：走统一退出入口（停托盘、停服务、兜底强退）。"""
+            self.request_exit("tray")
 
         def wait_until_ready(self) -> bool:
             deadline = time.time() + SERVER_START_TIMEOUT_SECONDS

@@ -123,7 +123,10 @@ def _statement_import(conn, company_id: int, item: dict, source: Path,
 # ---------------------------------------------------------------------------
 
 def receipt_business_key(fields: dict) -> str:
-    """同资金助手 1.8.7：交易流水号（截断值不用）+ 金额；否则回单号 + 金额。"""
+    """同资金助手 1.8.7：交易流水号（截断值 <6 不用）+ 金额；否则回单号 + 金额。
+
+    占位符（"-" "/" "无" "—"）视为没有；交易流水号、回单号都没有的回单不参与去重。
+    """
     if not isinstance(fields, dict):
         return ""
     amount = fields.get("amount")
@@ -134,10 +137,14 @@ def receipt_business_key(fields: dict) -> str:
     if not amount_key:
         return ""
     ref = str(fields.get("txn_ref") or "").strip()
+    if ref in {"-", "/", "无", "—"}:
+        ref = ""
+    no = str(fields.get("receipt_no") or "").strip()
+    if no in {"-", "/", "无", "—"}:
+        no = ""
     if ref and len(ref) >= 6:
         return f"ref:{ref}|{amount_key}"
-    no = str(fields.get("receipt_no") or "").strip()
-    if no and len(no) >= 6:
+    if no:
         return f"no:{no}|{amount_key}"
     return ""
 

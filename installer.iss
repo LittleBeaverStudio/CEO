@@ -1,6 +1,6 @@
 ; 首席执行官 —— Inno Setup 安装脚本
 #define AppName "首席执行官"
-#define AppVersion "1.4.6"
+#define AppVersion "1.4.7"
 #define AppExeName "首席执行官.exe"
 #define AppPublisher "小河狸工作室"
 
